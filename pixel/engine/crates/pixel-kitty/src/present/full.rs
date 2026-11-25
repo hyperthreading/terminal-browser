@@ -43,8 +43,8 @@ impl Kitty {
         };
         let transmit = self.transmit(canvas, placement);
         match pixel_core::profiler::span("kitty.handoff", || self.hand_off_frame(pixels))? {
-            Some((medium, name)) => {
-                out.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &name, medium, self.wrapper));
+            Some((medium, name, compressed_size)) => {
+                out.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &name, medium, compressed_size, self.wrapper));
             }
             None => out.extend_from_slice(&crate::kitty::kitty_transmit_placed(transmit, pixels, self.wrapper)),
         }
