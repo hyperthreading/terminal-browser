@@ -50,7 +50,7 @@ export class TabManager {
   constructor(
     private readonly host: TabHost,
     private readonly fallbackUrl: string,
-    private readonly opaqueMarkdown = false,
+    private readonly opaqueMarkdown = true,
   ) {}
 
   get active(): Tab | null {

@@ -338,7 +338,7 @@ class Session {
         requestRender: () => this.render(),
       },
       this.defaultUrl,
-      (ctx.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE ?? process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE) === "1",
+      markdownScrollReuseEnabled(ctx.env),
     );
   }
 
@@ -1790,9 +1790,11 @@ class Session {
 
   pageContext(): PageContext {
     const colors = this.root?.info.colors;
-    const hideScrollbar =
-      (this.ctx.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE ?? process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE) === "1";
-    return { cwd: this.ctx.cwd, theme: colors ? makeTheme(colors) : null, hideScrollbar };
+    return {
+      cwd: this.ctx.cwd,
+      theme: colors ? makeTheme(colors) : null,
+      hideScrollbar: markdownScrollReuseEnabled(this.ctx.env),
+    };
   }
 
   showsStartPage(): boolean {
@@ -1833,6 +1835,11 @@ function rememberUrl(url: string) {
   try {
     setLastUrl(url);
   } catch { }
+}
+
+function markdownScrollReuseEnabled(env: NodeJS.ProcessEnv): boolean {
+  const value = (env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE ?? process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE)?.trim();
+  return value !== "0" && value !== "false";
 }
 
 interface RexClientEntry {
