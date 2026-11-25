@@ -421,7 +421,7 @@ impl Engine {
             last_frame: Instant::now(),
             last_input: Instant::now(),
             frame_slot: Instant::now(),
-            present_after: frame::PRESENT_AFTER_MAX,
+            present_after: frame::PRESENT_AFTER_INIT,
             ready_times: std::collections::VecDeque::new(),
             last_frame_bytes: 0,
             frame_deferred: false,
@@ -620,7 +620,7 @@ impl Engine {
         let mut first_wait = if !self.host_visible {
             if out_empty { wait } else { Some(Duration::ZERO) }
         } else if self.frame_deferred && let Some(due) = self.frame_due {
-            Some(due.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
+            Some(due.saturating_duration_since(Instant::now()))
         } else if self.animating() || self.frame_deferred {
             Some(self.until_next_animation_frame())
         } else if !out_empty {
@@ -727,7 +727,10 @@ impl Engine {
         self.emit_input_lines(&mut out);
         self.drain_images();
         out.append(&mut self.pending);
-        if !input_pending || self.frame_slot.elapsed() >= self.paint_interval_with_input_pending() {
+        let has_wheel_out = out.iter().any(|e| matches!(e, EngineEvent::Wheel { .. }));
+        if (!input_pending && !has_wheel_out)
+            || self.frame_slot.elapsed() >= self.paint_interval_with_input_pending()
+        {
             self.frame()?;
         }
         self.rehover_after_layout();

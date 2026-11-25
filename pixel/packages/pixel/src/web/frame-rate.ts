@@ -21,17 +21,25 @@ export function onFrameRateChange(listener: () => void) {
   };
 }
 
-export function frameRate() {
-  const configured = Number(process.env.PIXEL_FPS);
-  if (Number.isFinite(configured) && configured > 0) {
-    return clamp(configured);
-  }
-  if (requested > 0) {
-    return requested;
-  }
+function displayFrameRate() {
   const fastest = Math.max(
     0,
     ...screen.getAllDisplays().map((display) => display.displayFrequency),
   );
   return fastest > 0 ? Math.min(240, Math.round(fastest)) : 60;
+}
+
+export function frameRate() {
+  const configured = Number(process.env.PIXEL_FPS);
+  if (Number.isFinite(configured) && configured > 0) {
+    return clamp(configured);
+  }
+  const display = displayFrameRate();
+  if (requested > 0) {
+    // Oversample offscreen Chromium up to the display refresh rate (2x) so its
+    // internal compositor timer does not beat against a lower engine cap (e.g.
+    // render.fps=60 on a 120Hz panel).
+    return requested < display ? clamp(Math.min(display, requested * 2)) : requested;
+  }
+  return display;
 }

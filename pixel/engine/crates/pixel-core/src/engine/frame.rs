@@ -8,11 +8,12 @@ use crate::surfaces::Rect;
 
 const PAINT_INTERVAL_WITH_INPUT_PENDING: Duration = Duration::from_millis(16);
 const UNCAPPED_ANIMATION_STEP: Duration = Duration::from_millis(6);
-pub(super) const PRESENT_AFTER_MAX: Duration = Duration::from_micros(7300);
-const PRESENT_AFTER_MIN: Duration = Duration::from_micros(2500);
-const PRESENT_MARGIN: Duration = Duration::from_millis(1);
-const PRESENT_RELAX_PER_FRAME: Duration = Duration::from_micros(50);
-const RECENT_FRAMES: usize = 120;
+pub(super) const PRESENT_AFTER_INIT: Duration = Duration::from_micros(2000);
+pub(super) const PRESENT_AFTER_MAX: Duration = Duration::from_micros(4000);
+const PRESENT_AFTER_MIN: Duration = Duration::from_micros(1000);
+const PRESENT_MARGIN: Duration = Duration::from_micros(400);
+const PRESENT_RELAX_PER_FRAME: Duration = Duration::from_micros(200);
+const RECENT_FRAMES: usize = 32;
 pub(super) const DEFAULT_MAX_FPS: f32 = 0.0;
 
 impl Engine {
@@ -119,8 +120,10 @@ impl Engine {
         crate::profiler::span("frame", || -> io::Result<()> {
             let start = Instant::now();
             let interval = self.frame_interval();
+            let next_slot = self.frame_slot + interval;
+            let paced = !interval.is_zero() && start >= next_slot && start < next_slot + interval;
             let slot = slot_for(self.frame_slot, interval, start);
-            self.backend.schedule_present((!interval.is_zero()).then(|| slot + self.present_after));
+            self.backend.schedule_present(paced.then(|| slot + self.present_after));
             let mut damage: Vec<(usize, Option<Vec<Rect>>, Option<Shift>)> = Vec::new();
             for (i, resized) in work {
                 let size = self.comp.views[i].size;
@@ -253,8 +256,13 @@ impl Engine {
             self.ready_times.pop_front();
         }
         self.ready_times.push_back(took);
-        let slowest = self.ready_times.iter().max().copied().unwrap_or_default();
-        let target = (slowest + PRESENT_MARGIN).clamp(PRESENT_AFTER_MIN, PRESENT_AFTER_MAX);
+        let mut sorted: Vec<Duration> = self.ready_times.iter().copied().collect();
+        sorted.sort_unstable();
+        let p90 = sorted
+            .get((sorted.len().saturating_sub(1)) * 9 / 10)
+            .copied()
+            .unwrap_or_default();
+        let target = (p90 + PRESENT_MARGIN).clamp(PRESENT_AFTER_MIN, PRESENT_AFTER_MAX);
         self.present_after = target.max(self.present_after.saturating_sub(PRESENT_RELAX_PER_FRAME));
     }
 

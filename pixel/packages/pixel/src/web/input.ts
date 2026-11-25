@@ -137,6 +137,17 @@ export class PageInput {
     this.lastSentY = y;
   }
 
+  private wheelPoint(event: WheelEvent, scale: number): { x: number; y: number } {
+    if (Number.isFinite(event.x) && Number.isFinite(event.y)) {
+      const x = Math.max(0, Math.round(event.x / scale));
+      const y = Math.max(0, Math.round(event.y / scale));
+      this.lastX = x;
+      this.lastY = y;
+      return { x, y };
+    }
+    return { x: this.lastX, y: this.lastY };
+  }
+
   wheel(event: WheelEvent) {
     this.syncFocus();
     if (event.mods.ctrl && event.precise) {
@@ -148,6 +159,7 @@ export class PageInput {
       return;
     }
     const scale = this.target.scale();
+    const { x, y } = this.wheelPoint(event, scale);
     this.wheelRemainderX += -event.deltaX / scale;
     this.wheelRemainderY += -event.deltaY / scale;
     const deltaX = wholeDelta(this.wheelRemainderX);
@@ -157,8 +169,8 @@ export class PageInput {
     if (deltaX === 0 && deltaY === 0) return;
     this.send({
       type: "mouseWheel",
-      x: this.lastX,
-      y: this.lastY,
+      x,
+      y,
       deltaX,
       deltaY,
       wheelTicksX: deltaX / 40,
@@ -174,11 +186,12 @@ export class PageInput {
     const ticksX = -Math.sign(event.deltaX);
     const ticksY = -Math.sign(event.deltaY);
     if (ticksX === 0 && ticksY === 0) return;
+    const { x, y } = this.wheelPoint(event, this.target.scale());
     const step = WHEEL_DETENT_PX;
     this.send({
       type: "mouseWheel",
-      x: this.lastX,
-      y: this.lastY,
+      x,
+      y,
       deltaX: ticksX * step,
       deltaY: ticksY * step,
       wheelTicksX: ticksX,
@@ -192,10 +205,11 @@ export class PageInput {
   private pinch(event: WheelEvent) {
     const pinchScale = 1 - event.deltaY / 100;
     if (pinchScale <= 0) return;
+    const { x, y } = this.wheelPoint(event, this.target.scale());
     this.send({
       type: "mouseWheel",
-      x: this.lastX,
-      y: this.lastY,
+      x,
+      y,
       deltaX: 0,
       deltaY: 100 * Math.log(pinchScale),
       wheelTicksX: 0,

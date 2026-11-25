@@ -143,3 +143,16 @@ test("input sent after a failed probe with nothing queued goes straight through"
   await settle();
   assert.deepEqual(typed(calls), ["a"]);
 });
+
+test("wheel uses scaled event coordinates even before any pointer move", () => {
+  const { calls, target } = fakeTarget();
+  target.scale = () => 2;
+  new PageInput(target).wheel({ x: 300, y: 420, deltaX: 0, deltaY: 80, precise: true, mods });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "sendInputEvent");
+  assert.equal(calls[0][1].type, "mouseWheel");
+  assert.equal(calls[0][1].x, 150);
+  assert.equal(calls[0][1].y, 210);
+  assert.equal(calls[0][1].deltaY, -40);
+  assert.equal(calls[0][1].hasPreciseScrollingDeltas, true);
+});

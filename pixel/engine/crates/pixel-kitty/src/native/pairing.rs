@@ -10,6 +10,8 @@ const STREAM_WINDOW: Duration = Duration::from_millis(200);
 const REPORT_GRACE: Duration = Duration::from_millis(150);
 const UNREPORTED_LINES: f32 = 3.0;
 const UNREPORTED_MOVES: u32 = 3;
+// Matches Chromium's Cocoa wheel scaling (40 CSS px per accelerated macOS wheel tick).
+const COCOA_WHEEL_TICK_PX: f32 = 40.0;
 
 pub(crate) struct NativePairing {
     held: VecDeque<(f32, f32)>,
@@ -112,11 +114,11 @@ impl NativePairing {
                     if let Some(point) = point {
                         hover.note_cursor(scale_point(point, scale), now);
                     }
-                    if !precise {
-                        continue;
-                    }
+                    let stale = self
+                        .last_precise
+                        .is_some_and(|at| now.saturating_duration_since(at) > STREAM_WINDOW);
                     self.last_precise = Some(now);
-                    if phase & PHASE_BEGAN != 0 {
+                    if phase & PHASE_BEGAN != 0 || (!precise && stale) {
                         self.settle_by_trust();
                         self.forget_held();
                         self.undecided_since = None;
@@ -125,7 +127,14 @@ impl NativePairing {
                         self.rejected = false;
                         self.swipes.push(self.ready.len());
                     }
-                    let px = (delta_x * scale, delta_y * scale);
+                    let unit = if precise { scale } else { scale * COCOA_WHEEL_TICK_PX };
+                    let px = (delta_x * unit, delta_y * unit);
+                    let verdict = hover.verdict(now, pane, pad);
+                    if !precise && matches!(verdict, Verdict::Discard) {
+                        self.paired = false;
+                        self.forget_held();
+                        continue;
+                    }
                     if self.paired {
                         self.ready.push(px);
                         continue;
@@ -133,7 +142,7 @@ impl NativePairing {
                     if self.rejected {
                         continue;
                     }
-                    match hover.verdict(now, pane, pad) {
+                    match verdict {
                         Verdict::Deliver if hover.calibrated() => {
                             if !self.unconfirmed {
                                 self.unconfirmed = true;
@@ -280,7 +289,8 @@ impl NativePairing {
     fn hold(&mut self, px: (f32, f32)) {
         self.held.push_back(px);
         self.held_travel += px.0.abs() + px.1.abs();
-        while self.held_travel > HOLD_LIMIT
+        while self.held.len() > 1
+            && self.held_travel > HOLD_LIMIT
             && let Some((dx, dy)) = self.held.pop_front()
         {
             self.held_travel -= dx.abs() + dy.abs();
@@ -512,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn ticks_stay_on_the_discrete_path_without_precise_native_deltas() {
+    fn ticks_stay_on_the_discrete_path_when_no_native_scroll_arrives() {
         let mut pairing = NativePairing::new();
         let mut hover = HoverOracle::new();
         let now = Instant::now();
@@ -520,21 +530,74 @@ mod tests {
             !pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover),
             "nothing native arrived at all"
         );
+    }
+
+    #[test]
+    fn non_precise_wheel_uses_cocoa_tick_scaling_swallows_pty_tick_and_stops_outside_pane() {
+        let (mut pairing, mut hover, now) = located();
         pairing.ingest(
             vec![NativeEvent::Scroll {
                 delta_x: 0.0,
-                delta_y: 5.0,
+                delta_y: -3.5,
                 precise: false,
-                phase: PHASE_BEGAN,
-                point: Some((500.0, 500.0)),
+                phase: 0,
+                point: Some((250.0, 250.0)),
             }],
-            1.0,
+            2.0,
             now,
             &mut hover,
             PANE,
             PAD,
         );
-        assert!(!pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover));
+        assert_eq!(
+            pairing.take().1,
+            vec![(0.0, -3.5 * COCOA_WHEEL_TICK_PX * 2.0)],
+            "accelerated Cocoa tick scales by 40 CSS px * display scale"
+        );
+        assert!(
+            pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover),
+            "duplicate PTY SGR wheel tick is swallowed"
+        );
+
+        pairing.ingest(
+            vec![NativeEvent::Scroll {
+                delta_x: 0.0,
+                delta_y: -5.0,
+                precise: false,
+                phase: 0,
+                point: Some((900.0, 250.0)),
+            }],
+            2.0,
+            now,
+            &mut hover,
+            PANE,
+            PAD,
+        );
+        assert_eq!(pairing.take().1, Vec::<(f32, f32)>::new());
+
+        let mut pairing2 = NativePairing::new();
+        let mut hover2 = HoverOracle::new();
+        pairing2.ingest(
+            vec![NativeEvent::Scroll {
+                delta_x: 0.0,
+                delta_y: -8.0,
+                precise: false,
+                phase: 0,
+                point: Some((250.0, 250.0)),
+            }],
+            2.0,
+            now,
+            &mut hover2,
+            PANE,
+            PAD,
+        );
+        assert!(pairing2.take().1.is_empty(), "held while pane uncalibrated");
+        assert!(pairing2.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover2));
+        assert_eq!(
+            pairing2.take().1,
+            vec![(0.0, -8.0 * COCOA_WHEEL_TICK_PX * 2.0)],
+            "large first trackball flick is flushed intact, not dropped by HOLD_LIMIT"
+        );
     }
 
     #[test]
@@ -1270,7 +1333,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheel_notches_stay_on_the_terminal_path_for_every_pane() {
+    fn mouse_wheel_notches_deliver_to_visible_pane_and_rollback_on_hidden_pane() {
         let start = Instant::now();
         let mut visible = Instance::located_at(LEFT, start);
         let mut hidden = Instance::located_at(LEFT, start);
@@ -1284,10 +1347,11 @@ mod tests {
         visible.feed(notch, start);
         hidden.feed(notch, start);
         assert!(
-            !visible.tick((500.0, 500.0), start),
-            "the terminal's own tick is the scroll"
+            visible.tick((500.0, 500.0), start),
+            "duplicate terminal tick is swallowed by the native accelerated wheel"
         );
-        assert_eq!(visible.delivered, 0.0);
+        hidden.settle(start + REPORT_GRACE + Duration::from_millis(5));
+        assert_eq!(visible.delivered, 3.0 * COCOA_WHEEL_TICK_PX);
         assert_eq!(hidden.delivered, 0.0);
     }
 
