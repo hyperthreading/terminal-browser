@@ -190,7 +190,8 @@ export async function renderMarkdown(
   source: string,
   title: string,
   theme: Theme | null,
-  hideScrollbar = process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE === "1",
+  hideScrollbar = process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE !== "0" &&
+    process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE !== "false",
 ): Promise<string> {
   const body = await (await pipeline)(source);
   const { bg, fg, muted, accent, hairline, field, red, green, yellow, magenta, cyan } = pageColors(theme);
