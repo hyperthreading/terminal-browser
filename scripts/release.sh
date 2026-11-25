@@ -117,8 +117,33 @@ while [ -L "\$SELF" ]; do
 done
 ROOT="\$(CDPATH= cd -- "\$(dirname -- "\$SELF")/.." && pwd -P)"
 export TERMINAL_BROWSER_DIST_ROOT="\$ROOT"
-export ELECTRON_RUN_AS_NODE=1
 $NATIVE_SCROLL
+NODE_BIN=""
+if [ "\${TERMINAL_BROWSER_CLI_NODE:-1}" != "0" ]; then
+  CANDIDATE="\$(command -v node 2>/dev/null || true)"
+  case "\$CANDIDATE" in
+    ""|*/shims/node) CANDIDATE="" ;;
+  esac
+  if [ -n "\$CANDIDATE" ] && [ -x "\$CANDIDATE" ]; then
+    NODE_BIN="\$CANDIDATE"
+  else
+    for CANDIDATE in \\
+      "\$HOME/.local/share/mise/installs/node/lts/bin/node" \\
+      "\$HOME/.local/share/mise/installs/node/latest/bin/node" \\
+      /opt/homebrew/bin/node \\
+      /usr/local/bin/node \\
+      /usr/bin/node; do
+      if [ -x "\$CANDIDATE" ]; then
+        NODE_BIN="\$CANDIDATE"
+        break
+      fi
+    done
+  fi
+fi
+if [ -n "\$NODE_BIN" ]; then
+  exec "\$NODE_BIN" "\$ROOT/cli/dist/main.js" "\$@"
+fi
+export ELECTRON_RUN_AS_NODE=1
 exec "\$ROOT/$ELECTRON_EXE" "\$ROOT/cli/dist/main.js" "\$@"
 EOF
 chmod +x "$STAGE/bin/terminal-browser"
