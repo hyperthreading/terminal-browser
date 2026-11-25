@@ -161,6 +161,10 @@ impl TerminalBackend {
         self.presenter.set_image_rate_limit(bytes_per_sec);
     }
 
+    pub fn set_remote_mode(&mut self, on: bool) {
+        self.presenter.set_remote_mode(on);
+    }
+
     pub fn note(&mut self, text: String) {
         self.presenter.note(text);
     }
@@ -170,6 +174,7 @@ impl TerminalBackend {
             logging::warn("engine", format!("could not clear the presenter overlay: {error}"));
         }
     }
+
 
     fn apply_window(&mut self, ws: &WindowSize, source: &str) -> io::Result<()> {
         let estimate = ws.cell_size();

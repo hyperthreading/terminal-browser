@@ -84,6 +84,7 @@ pub(crate) trait Presenter: Send {
     }
     fn highlight_transmits(&mut self, _on: bool) {}
     fn force_tiles(&mut self, _on: Option<bool>) {}
+    fn set_remote_mode(&mut self, _on: bool) {}
 }
 
 pub(crate) struct KittyPresenter {
@@ -257,6 +258,10 @@ impl Presenter for KittyPresenter {
 
     fn highlight_transmits(&mut self, on: bool) {
         self.kitty.set_highlight_transmits(on);
+    }
+
+    fn set_remote_mode(&mut self, on: bool) {
+        self.kitty.set_remote_mode(on);
     }
 
     fn force_tiles(&mut self, on: Option<bool>) {
