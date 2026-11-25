@@ -498,8 +498,8 @@ impl Kitty {
         let len = (size.0 * size.1 * 4) as usize;
         match self.patch_medium() {
             Some(medium) => {
-                let name = pixel_core::profiler::span("kitty.handoff", || self.hand_off_payload(medium, len, fill))?;
-                out.extend_from_slice(&crate::kitty::kitty_transmit_unplaced(id, size.0, size.1, &name, medium, self.wrapper));
+                let (name, compressed_size) = pixel_core::profiler::span("kitty.handoff", || self.hand_off_upload(medium, len, fill))?;
+                out.extend_from_slice(&crate::kitty::kitty_transmit_unplaced(id, size.0, size.1, &name, medium, compressed_size, self.wrapper));
             }
             None => {
                 let mut data = vec![0u8; len];
@@ -690,7 +690,11 @@ impl Kitty {
         let spent_before = *spent;
         for k in visible.clone() {
             let entry = state.stripes.get_mut(&k).expect("inserted above");
-            let complete = (moved || !stacks) && entry.unknown.is_empty() && entry.patches.len() >= 2 && !consolidated && medium.is_none_or(|m| self.has_ready_payload(m, stripe_bytes));
+            let complete = (moved || !stacks)
+                && entry.unknown.is_empty()
+                && entry.patches.len() >= 2
+                && !consolidated
+                && (self.compressed_shm || medium.is_none_or(|m| self.has_ready_payload(m, stripe_bytes)));
             let pending = std::mem::take(&mut entry.pending);
             let rects = if complete { vec![Rect::sized(area.w, stripe_px)] } else { pending };
             let stripe_top = layer.origin_y + k * stripe;
