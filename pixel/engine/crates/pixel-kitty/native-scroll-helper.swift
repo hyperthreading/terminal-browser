@@ -43,11 +43,11 @@ private final class WindowProbe {
     private var lastRect: CGRect?
     private var lastProbe = 0.0
 
-    func refresh(_ point: CGPoint, force: Bool) {
+    func refresh(_ point: CGPoint, force: Bool, idleRefresh: Bool = false) {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         let moved = hypot(point.x - lastPoint.x, point.y - lastPoint.y) > 2
-        guard force || (moved && now - lastProbe > 0.08) else {
+        guard force || (moved && now - lastProbe > 0.08) || (idleRefresh && now - lastProbe > 0.25) else {
             lock.unlock()
             return
         }
@@ -101,17 +101,23 @@ private final class PositionStream {
         lock.unlock()
         let point = cursorPoint()
         emit("m \(point.x) \(point.y)")
-        windowProbe.refresh(point, force: false)
+        windowProbeQueue.async {
+            windowProbe.refresh(point, force: false)
+        }
     }
 }
 
+private let windowProbeQueue = DispatchQueue(label: "pixel.window-probe", qos: .userInteractive)
 private let positions = PositionStream()
 
 NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { event in
     let precise = event.hasPreciseScrollingDeltas ? 1 : 0
     let point = cursorPoint()
-    windowProbe.refresh(point, force: event.phase.contains(.began))
+    let began = event.phase.contains(.began)
     emit("s \(event.scrollingDeltaY) \(event.phase.rawValue) \(event.momentumPhase.rawValue) \(precise) \(event.scrollingDeltaX) \(point.x) \(point.y)")
+    windowProbeQueue.async {
+        windowProbe.refresh(point, force: began, idleRefresh: precise == 0)
+    }
 }
 
 NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { _ in
