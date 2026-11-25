@@ -81,6 +81,7 @@ pub struct Kitty {
     screen: Option<Screen>,
     cell_change: Option<(u32, u32)>,
     transport: FrameTransport,
+    compressed_shm: bool,
     transport_retry: TransportRetry,
     relayed_replies: bool,
     herdr: Option<herdr::Herdr>,
@@ -102,6 +103,7 @@ pub struct Kitty {
     present_at: Option<Instant>,
     ready_at: Option<Instant>,
     shm_pool: Option<shm_pool::ShmPool>,
+    frame_compress_bytes: usize,
     overlay: present::Overlay,
     flashes: present::Flashes,
     terminal_id: u64,
@@ -165,6 +167,22 @@ impl Kitty {
                 kitty.transport = kitty.probe_transport(tty, env)?;
                 kitty.identity = kitty.probe_identity(tty, env)?;
                 kitty.present = kitty.choose_present(tty, env)?;
+                let rex_session = env.var("TERM_PROGRAM").as_deref() == Some("rex")
+                    && env.var("REX_SESSION").is_some_and(|session| !session.is_empty());
+                let requested = env.var("PIXEL_REX_COMPRESSED_SHM").as_deref() == Some("1");
+                let ssh = present::over_ssh(env);
+                kitty.compressed_shm = (kitty.identity == Identity::Rex || rex_session)
+                    && kitty.present == Presenter::Patched
+                    && !kitty.wrapper.relayed()
+                    && !ssh
+                    && requested;
+                pixel_core::logging::info(
+                    "terminal",
+                    format!(
+                        "compressed SHM: requested={requested} identity={:?} rex_session={rex_session} presenter={:?} transport={:?} relayed={} ssh={ssh} enabled={}",
+                        kitty.identity, kitty.present, kitty.transport, kitty.wrapper.relayed(), kitty.compressed_shm
+                    ),
+                );
             }
         }
         Ok(kitty)
@@ -180,6 +198,7 @@ impl Kitty {
             screen: None,
             cell_change: None,
             transport: FrameTransport::Inline,
+            compressed_shm: false,
             transport_retry: TransportRetry::Settled,
             relayed_replies: false,
             herdr: None,
@@ -201,6 +220,7 @@ impl Kitty {
             present_at: None,
             ready_at: None,
             shm_pool: None,
+            frame_compress_bytes: 0,
             overlay: present::Overlay::default(),
             flashes: present::Flashes::default(),
             terminal_id: NEXT_TERMINAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -469,6 +489,7 @@ impl Kitty {
 
     pub fn draw(&mut self, tty: &mut dyn Tty, frame: pixel_raster::PixelFrame<'_>) -> io::Result<usize> {
         self.payload_bytes = 0;
+        self.frame_compress_bytes = 0;
         let canvas = frame.canvas;
         if self.hosted {
             if tty.host().is_some_and(|host| host.closed) {
@@ -565,8 +586,8 @@ impl Kitty {
         }
         let transmit = self.transmit(canvas, placement);
         match self.hand_off_frame(&canvas.pixels)? {
-            Some((medium, name)) => {
-                frame.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &name, medium, Wrapper::None));
+            Some((medium, name, compressed_size)) => {
+                frame.extend_from_slice(&crate::kitty::kitty_transmit_named(transmit, &name, medium, compressed_size, Wrapper::None));
             }
             None => frame.extend_from_slice(&crate::kitty::kitty_transmit_placed(transmit, &canvas.pixels, Wrapper::None)),
         }

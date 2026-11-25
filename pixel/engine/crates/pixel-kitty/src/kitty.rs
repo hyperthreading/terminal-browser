@@ -84,6 +84,7 @@ pub(crate) fn kitty_transmit_named(
     transmit: Transmit,
     name: &str,
     medium: Medium,
+    compressed_size: Option<usize>,
     wrapper: Wrapper,
 ) -> Vec<u8> {
     let Transmit {
@@ -95,18 +96,28 @@ pub(crate) fn kitty_transmit_named(
     let payload = BASE64.encode(name);
     let keys = transmit.keys();
     let t = medium.key();
+    let compression = compressed_size.map_or_else(String::new, |size| format!(",o=z,S={size}"));
     let seq = format!(
-        "\x1b_Ga=T,f=32,s={width},v={height},t={t},i={image_id},{keys},q=2;{payload}\x1b\\"
+        "\x1b_Ga=T,f=32,s={width},v={height},t={t},i={image_id},{keys},q=2{compression};{payload}\x1b\\"
     );
     let mut out = Vec::new();
     emit(&mut out, seq.as_bytes(), wrapper);
     out
 }
 
-pub(crate) fn kitty_transmit_unplaced(image_id: u32, width: u32, height: u32, name: &str, medium: Medium, wrapper: Wrapper) -> Vec<u8> {
+pub(crate) fn kitty_transmit_unplaced(
+    image_id: u32,
+    width: u32,
+    height: u32,
+    name: &str,
+    medium: Medium,
+    compressed_size: Option<usize>,
+    wrapper: Wrapper,
+) -> Vec<u8> {
     let payload = BASE64.encode(name);
     let t = medium.key();
-    let seq = format!("\x1b_Ga=t,f=32,s={width},v={height},t={t},i={image_id},q=2;{payload}\x1b\\");
+    let compression = compressed_size.map_or_else(String::new, |size| format!(",o=z,S={size}"));
+    let seq = format!("\x1b_Ga=t,f=32,s={width},v={height},t={t},i={image_id},q=2{compression};{payload}\x1b\\");
     let mut out = Vec::new();
     emit(&mut out, seq.as_bytes(), wrapper);
     out
@@ -417,6 +428,7 @@ mod tests {
             },
             "/px-1-0-p3",
             Medium::Shared,
+            None,
             Wrapper::None,
         );
         let text = String::from_utf8(out).unwrap();
@@ -425,6 +437,24 @@ mod tests {
             kitty_delete_placement(9),
             b"\x1b_Ga=d,d=i,i=9,p=1,q=2\x1b\\"
         );
+    }
+
+    #[test]
+    fn compressed_named_uploads_carry_materialized_payload_size() {
+        let transmit = Transmit {
+            image_id: 9,
+            width: 64,
+            height: 128,
+            placement: Placement::Cursor { z: 0, offset: (0, 0) },
+            transient: false,
+        };
+        let placed = kitty_transmit_named(transmit, "/px", Medium::Shared, Some(127), Wrapper::None);
+        let unplaced = kitty_transmit_unplaced(9, 64, 128, "/px", Medium::Shared, Some(127), Wrapper::None);
+        for command in [placed, unplaced] {
+            let text = String::from_utf8(command).unwrap();
+            assert!(text.contains("t=s"));
+            assert!(text.ends_with(",o=z,S=127;L3B4\x1b\\"));
+        }
     }
 
     #[test]
