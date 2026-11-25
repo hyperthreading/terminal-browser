@@ -183,7 +183,7 @@ impl Kitty {
                 kitty.present = kitty.choose_present(tty, env)?;
                 let rex_session = env.var("TERM_PROGRAM").as_deref() == Some("rex")
                     && env.var("REX_SESSION").is_some_and(|session| !session.is_empty());
-                let requested = env.var("PIXEL_REX_COMPRESSED_SHM").as_deref() == Some("1");
+                let requested = compressed_shm_enabled_by_env(env);
                 let ssh = present::over_ssh(env);
                 kitty.compressed_shm = (kitty.identity == Identity::Rex || rex_session)
                     && kitty.present == Presenter::Patched
@@ -761,6 +761,13 @@ pub const DEFAULT_CELL: (u32, u32) = (16, 34);
 const DEFAULT_REMOTE_BYTES_PER_SEC: f32 = 1_200_000.0;
 const DEFAULT_REMOTE_QUANT_BITS: u8 = 4;
 
+fn compressed_shm_enabled_by_env(env: &dyn Vars) -> bool {
+    !matches!(
+        env.var("PIXEL_REX_COMPRESSED_SHM").as_deref().map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF")
+    )
+}
+
 const EMBED_GATE_TICK: Duration = Duration::from_micros(20);
 
 struct GateConfig {
@@ -1133,6 +1140,20 @@ mod tests {
         let _ = kitty.draw_full(&canvas, &canvas.pixels, &[], &mut out).unwrap();
         assert!(kitty.last_image_bytes() > 0 && kitty.last_image_bytes() < canvas.pixels.len());
         kitty.payloads.remove_all();
+    }
+
+    #[test]
+    fn compressed_shm_defaults_on_and_allows_opt_out() {
+        struct MapEnv(&'static [(&'static str, &'static str)]);
+        impl Vars for MapEnv {
+            fn var(&self, name: &str) -> Option<String> {
+                self.0.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_string())
+            }
+        }
+        assert!(compressed_shm_enabled_by_env(&MapEnv(&[])));
+        assert!(compressed_shm_enabled_by_env(&MapEnv(&[("PIXEL_REX_COMPRESSED_SHM", "1")])));
+        assert!(!compressed_shm_enabled_by_env(&MapEnv(&[("PIXEL_REX_COMPRESSED_SHM", "0")])));
+        assert!(!compressed_shm_enabled_by_env(&MapEnv(&[("PIXEL_REX_COMPRESSED_SHM", "false")])));
     }
 }
 

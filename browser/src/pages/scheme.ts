@@ -73,11 +73,12 @@ export function servePages(context: () => PageContext) {
   protocol.handle(DOC_SCHEME, async (request) => {
     const url = new URL(request.url);
     const ctx = context();
+    const envVal = process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE?.trim();
     return serveDocument(
       decodeURIComponent(url.pathname),
       request.headers.get("range"),
       ctx.theme,
-      ctx.hideScrollbar ?? process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE === "1",
+      ctx.hideScrollbar ?? (envVal !== "0" && envVal !== "false"),
     );
   });
 }
@@ -89,7 +90,7 @@ async function serveDocument(
   file: string,
   range: string | null,
   theme: Theme | null,
-  hideScrollbar = false,
+  hideScrollbar = true,
 ): Promise<Response> {
   try {
     const stat = await fs.promises.stat(file);
