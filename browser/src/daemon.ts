@@ -13,8 +13,16 @@ import { pruneSessions } from "./session/resume";
 import type { SessionHandle } from "./session/session";
 import { servePages } from "./pages/scheme";
 
-// what
-const IDLE_EXIT_MS = 15_000;
+const DEFAULT_IDLE_EXIT_MS = 30 * 60 * 1000;
+
+export function idleExitMs(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.TERMINAL_BROWSER_DAEMON_IDLE_MS?.trim().toLowerCase();
+  if (!raw) return DEFAULT_IDLE_EXIT_MS;
+  if (raw === "off" || raw === "false" || raw === "never") return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_IDLE_EXIT_MS;
+  return Math.floor(parsed);
+}
 
 
 interface OpenRequest {
@@ -55,16 +63,25 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
     const chosen = shown[shown.length - 1] ?? all[all.length - 1];
     return chosen?.pageContext() ?? { cwd: process.cwd(), theme: null };
   });
+  // Prevent Electron's default window-all-closed auto-quit from killing the
+  // daemon the instant the last session closes; scheduleIdleExit owns exit.
+  app.on("window-all-closed", () => {});
+
+  const idleMs = idleExitMs();
   let seq = 0;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   const scheduleIdleExit = () => {
-    if (idleTimer) clearTimeout(idleTimer);
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (sessions.size > 0 || idleMs === null) return;
     idleTimer = setTimeout(() => {
       if (sessions.size > 0) return;
       pruneSessions();
       app.exit(0);
-    }, IDLE_EXIT_MS);
+    }, idleMs);
   };
   scheduleIdleExit();
 
@@ -125,7 +142,10 @@ export async function runDaemon(cdpPort: number | null): Promise<void> {
             connection.end();
             return;
           }
-          if (idleTimer) clearTimeout(idleTimer);
+          if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+          }
           key = `${process.pid}-${++seq}`;
           const sessionKey = key;
           const { OSC7577_TOKEN: resumeToken, ...env } = message.env ?? {};
