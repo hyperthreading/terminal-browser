@@ -51,6 +51,7 @@ export class TabManager {
   constructor(
     private readonly host: TabHost,
     private readonly fallbackUrl: string,
+    private readonly opaqueMarkdown = false,
   ) {}
 
   get active(): Tab | null {
@@ -83,7 +84,7 @@ export class TabManager {
       // intentionally don't detect if a new .md tab was loaded because it would force us to destroy the webview and
       // recreate it to apply transparency. The most clever implementation simply rebuilds browser state when this
       // happens, but it's a little complex and this case is much less often than initially spawning on .md for our users
-      transparent: first && isMarkdownDocument(url),
+      transparent: first && isMarkdownDocument(url) && !this.opaqueMarkdown,
       state: initialWebViewState(url),
       customTitle: null,
       targetId: null,

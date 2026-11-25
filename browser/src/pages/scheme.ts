@@ -18,6 +18,7 @@ export const HOME_URL = "https://terminal-browser.com";
 export interface PageContext {
   cwd: string;
   theme: Theme | null;
+  hideScrollbar?: boolean;
 }
 
 type Rgba = [number, number, number, number];
@@ -71,21 +72,32 @@ export function servePages(context: () => PageContext) {
   });
   protocol.handle(DOC_SCHEME, async (request) => {
     const url = new URL(request.url);
-    return serveDocument(decodeURIComponent(url.pathname), request.headers.get("range"), context().theme);
+    const ctx = context();
+    return serveDocument(
+      decodeURIComponent(url.pathname),
+      request.headers.get("range"),
+      ctx.theme,
+      ctx.hideScrollbar ?? process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE === "1",
+    );
   });
 }
 
 const DOC_CSP =
   "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; frame-src https: http: data:; object-src 'none'";
 
-async function serveDocument(file: string, range: string | null, theme: Theme | null): Promise<Response> {
+async function serveDocument(
+  file: string,
+  range: string | null,
+  theme: Theme | null,
+  hideScrollbar = false,
+): Promise<Response> {
   try {
     const stat = await fs.promises.stat(file);
     if (!stat.isFile()) return new Response("", { status: 404 });
     const extension = path.extname(file).toLowerCase();
     if (extension === ".md" || extension === ".markdown") {
       const source = await fs.promises.readFile(file, "utf8");
-      return new Response(await renderMarkdown(source, path.basename(file), theme), {
+      return new Response(await renderMarkdown(source, path.basename(file), theme, hideScrollbar), {
         headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": MARKDOWN_CSP },
       });
     }

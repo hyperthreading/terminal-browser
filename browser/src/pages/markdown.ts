@@ -186,7 +186,12 @@ function text(value: string): ElementContent {
   return { type: "text", value };
 }
 
-export async function renderMarkdown(source: string, title: string, theme: Theme | null): Promise<string> {
+export async function renderMarkdown(
+  source: string,
+  title: string,
+  theme: Theme | null,
+  hideScrollbar = process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE === "1",
+): Promise<string> {
   const body = await (await pipeline)(source);
   const { bg, fg, muted, accent, hairline, field, red, green, yellow, magenta, cyan } = pageColors(theme);
   return `<!doctype html>
@@ -194,6 +199,7 @@ export async function renderMarkdown(source: string, title: string, theme: Theme
 <style>
   :root { color-scheme: dark light; }
   html, body { margin: 0; background: transparent; color: ${fg}; }
+  ${hideScrollbar ? "html::-webkit-scrollbar { display: none; }" : ""}
   body { font: 15px/1.65 ${BODY_FONT}; padding: 32px 40px 64px; max-width: 860px; }
   h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.6em 0 0.5em; font-weight: 600; }
   h1 { font-size: 1.8em; margin-top: 0; padding-bottom: 0.3em; border-bottom: 1px solid ${hairline}; }
