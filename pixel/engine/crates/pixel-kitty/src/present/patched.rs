@@ -42,6 +42,15 @@ impl Patched {
     fn tile_holes(&self) -> Vec<Rect> {
         self.opaque_rects().into_iter().chain(self.layers.iter().map(|layer| layer.area)).chain(self.web.as_ref().map(|web| web.area)).collect()
     }
+
+    #[cfg(test)]
+    pub(crate) fn seed_idle_patches(&mut self, count: usize) {
+        self.last_draw = Some(std::time::Instant::now());
+        for i in 0..count {
+            let id = (i + 10) as u32;
+            self.live.push(Patch { id, rect: Rect::sized(16, 16), z: id as i32 });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -337,7 +346,8 @@ impl Kitty {
     }
 
     pub fn idle_flatten_at(&self) -> Option<std::time::Instant> {
-        if self.present != super::Presenter::Patched
+        if self.remote_mode
+            || self.present != super::Presenter::Patched
             || self.patch_medium().is_none()
             || self.patches.live.len() <= IDLE_COMPACT_KEEP
         {

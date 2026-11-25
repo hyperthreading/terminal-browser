@@ -52,7 +52,7 @@ impl Engine {
 
     fn next_frame_at(&self) -> Option<Instant> {
         let transfer = |bytes: usize, budget: Option<f32>| {
-            budget.map_or(Duration::ZERO, |budget| Duration::from_secs_f32((bytes as f32 / budget).min(0.2)))
+            budget.map_or(Duration::ZERO, |budget| Duration::from_secs_f32((bytes as f32 / budget).min(0.35)))
         };
         let wait = transfer(self.last_frame_bytes, self.backend.byte_rate_limit())
             .max(transfer(self.backend.last_image_bytes(), self.backend.image_rate_limit()));

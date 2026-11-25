@@ -713,9 +713,10 @@ impl Kitty {
         let spent_before = *spent;
         for k in visible.clone() {
             let entry = state.stripes.get_mut(&k).expect("inserted above");
+            let min_patches = if self.remote_mode { 4 } else { 2 };
             let complete = (moved || !stacks)
                 && entry.unknown.is_empty()
-                && entry.patches.len() >= 2
+                && entry.patches.len() >= min_patches
                 && !consolidated
                 && (self.compressed_shm || medium.is_none_or(|m| self.has_ready_payload(m, stripe_bytes)));
             let pending = std::mem::take(&mut entry.pending);
