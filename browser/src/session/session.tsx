@@ -373,6 +373,7 @@ class Session {
         },
       },
       this.defaultUrl,
+      (ctx.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE ?? process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE) === "1",
     );
   }
 
@@ -2095,7 +2096,9 @@ class Session {
 
   pageContext(): PageContext {
     const colors = this.root?.info.colors;
-    return { cwd: this.ctx.cwd, theme: colors ? makeTheme(colors) : null };
+    const hideScrollbar =
+      (this.ctx.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE ?? process.env.TERMINAL_BROWSER_MARKDOWN_SCROLL_REUSE) === "1";
+    return { cwd: this.ctx.cwd, theme: colors ? makeTheme(colors) : null, hideScrollbar };
   }
 
   showsStartPage(): boolean {
