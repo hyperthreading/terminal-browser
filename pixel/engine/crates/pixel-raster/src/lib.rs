@@ -343,33 +343,22 @@ fn blit(dst: &mut Canvas, src: &Canvas, origin_x: u32, region: Rect, straighten:
     let src_col = region.x as usize * 4;
     let dst_col = dst_x as usize * 4;
     let y0 = region.y as usize;
-    let dst_rows = &mut dst.pixels[y0 * dst_stride..(y0 + rows) * dst_stride];
-    pixel_core::parallel::row_bands(
-        dst_rows,
-        dst_stride,
-        rows,
-        cols / 4,
-        1 << 20,
-        |band, first, count| {
-            for r in 0..count {
-                let src_start = (y0 + first + r) * src_stride + src_col;
-                let dst_start = r * dst_stride + dst_col;
-                let row = &mut band[dst_start..dst_start + cols];
-                row.copy_from_slice(&src.pixels[src_start..src_start + cols]);
-                if straighten {
-                    for px in row.chunks_exact_mut(4) {
-                        let a = px[3];
-                        if a != 0 && a != 255 {
-                            for c in &mut px[..3] {
-                                *c = ((u32::from(*c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
-                            }
-                        }
+    for r in 0..rows {
+        let src_start = (y0 + r) * src_stride + src_col;
+        let dst_start = (y0 + r) * dst_stride + dst_col;
+        let row = &mut dst.pixels[dst_start..dst_start + cols];
+        row.copy_from_slice(&src.pixels[src_start..src_start + cols]);
+        if straighten {
+            for px in row.chunks_exact_mut(4) {
+                let a = px[3];
+                if a != 0 && a != 255 {
+                    for c in &mut px[..3] {
+                        *c = ((u32::from(*c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
                     }
                 }
             }
-        },
-        |(), ()| (),
-    );
+        }
+    }
 }
 
 #[cfg(test)]
