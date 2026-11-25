@@ -1061,15 +1061,7 @@ impl Canvas {
         };
         let dst_from = y1 as usize * dst_stride;
         let dst_region = &mut self.pixels[dst_from..y2 as usize * dst_stride];
-        pixel_core::parallel::row_bands(
-            dst_region,
-            dst_stride,
-            rows,
-            (x2 - x1) as usize,
-            1 << 20,
-            |band, first, count| run_rows(band, y1 + first as i64, count),
-            |(), ()| (),
-        );
+        run_rows(dst_region, y1, rows);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1122,15 +1114,7 @@ impl Canvas {
         };
         let dst_from = y1 as usize * dst_stride;
         let dst_region = &mut self.pixels[dst_from..y2 as usize * dst_stride];
-        pixel_core::parallel::row_bands(
-            dst_region,
-            dst_stride,
-            rows,
-            (x2 - x1) as usize,
-            1 << 20,
-            |band, first, count| run_rows(band, y1 + first as i64, count),
-            |(), ()| (),
-        );
+        run_rows(dst_region, y1, rows);
     }
 
     pub fn blit_opaque_rgba(&mut self, x: f32, y: f32, src: &[u8], src_w: u32, src_h: u32) {

@@ -188,15 +188,31 @@ impl Painter<'_> {
         let canvas = &mut *self.canvas;
         pixel_core::profiler::span("paint.surface", || {
             pixel_core::surfaces::with(s.surface, |pixels| {
-                let unscaled = (rect.w.round().max(0.0) as u32, rect.h.round().max(0.0) as u32) == (pixels.width, pixels.height);
+                let dst_w = rect.w.round().max(0.0) as u32;
+                let dst_h = rect.h.round().max(0.0) as u32;
+                let unscaled = (dst_w, dst_h) == (pixels.width, pixels.height);
+                let (cx1, cy1, cx2, cy2) = canvas.clip_bounds();
+                let x0 = rect.x.round() as i64;
+                let y0 = rect.y.round() as i64;
+                let x1 = x0.max(cx1 as i64);
+                let y1 = y0.max(cy1 as i64);
+                let x2 = (x0 + i64::from(dst_w)).min(cx2 as i64);
+                let y2 = (y0 + i64::from(dst_h)).min(cy2 as i64);
+                let clip_w = (x2 - x1).max(0) as u64;
+                let clip_h = (y2 - y1).max(0) as u64;
+                let clip_px = clip_w * clip_h;
                 if unscaled {
-                    canvas.blit_bgra_rounded_hint(rect.x, rect.y, &pixels.pixels, pixels.width, pixels.height, s.radius);
+                    pixel_core::profiler::span_arg("paint.surface.unscaled", Some(clip_px), || {
+                        canvas.blit_bgra_rounded_hint(rect.x, rect.y, &pixels.pixels, pixels.width, pixels.height, s.radius);
+                    });
                 } else {
-                    let mut rgba = pixels.pixels.clone();
-                    for px in rgba.chunks_exact_mut(4) {
-                        px.swap(0, 2);
-                    }
-                    canvas.blit_scaled_rgba_rounded(rect.x, rect.y, rect.w, rect.h, &rgba, pixels.width, pixels.height, s.radius);
+                    pixel_core::profiler::span_arg("paint.surface.scaled", Some(clip_px), || {
+                        let mut rgba = pixels.pixels.clone();
+                        for px in rgba.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                        canvas.blit_scaled_rgba_rounded(rect.x, rect.y, rect.w, rect.h, &rgba, pixels.width, pixels.height, s.radius);
+                    });
                 }
             });
         });
