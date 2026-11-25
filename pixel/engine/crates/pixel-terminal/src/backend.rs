@@ -72,6 +72,7 @@ pub struct TerminalBackend {
     color_request_at: Option<Instant>,
     last_color_request: Option<Instant>,
     focused: bool,
+    remote_mode: bool,
     pointer: Option<(f32, f32)>,
     last_pointer_activity: Option<Instant>,
     queued: VecDeque<Event>,
@@ -133,6 +134,7 @@ impl TerminalBackend {
             color_request_at: None,
             last_color_request: None,
             focused: true,
+            remote_mode: false,
             pointer: None,
             last_pointer_activity: None,
             queued: VecDeque::new(),
@@ -163,6 +165,11 @@ impl TerminalBackend {
         self.presenter.set_image_rate_limit(bytes_per_sec);
     }
 
+    pub fn set_remote_mode(&mut self, on: bool) {
+        self.remote_mode = on;
+        self.presenter.set_remote_mode(on);
+    }
+
     pub fn note(&mut self, text: String) {
         self.presenter.note(text);
     }
@@ -177,6 +184,9 @@ impl TerminalBackend {
         self.presenter.close(&mut self.term);
         self.term.retarget(target)?;
         self.presenter = self.presenter.renew(&mut self.term, &self.session_env)?;
+        if self.remote_mode {
+            self.presenter.set_remote_mode(true);
+        }
         self.presenter.start_input(&mut self.term);
         let colors = self.term.query_colors()?;
         self.queued.push_back(Event::Colors(colors));

@@ -104,6 +104,10 @@ pub struct Kitty {
     ready_at: Option<Instant>,
     shm_pool: Option<shm_pool::ShmPool>,
     frame_compress_bytes: usize,
+    remote_mode: bool,
+    remote_bw_bps: f32,
+    remote_quant_bits: u8,
+    quant_scratch: Vec<u8>,
     overlay: present::Overlay,
     flashes: present::Flashes,
     terminal_id: u64,
@@ -137,6 +141,16 @@ impl Kitty {
         };
         let mut kitty = Self::blank(tty.output()?, tty.wrapper(), target);
         kitty.forced_image_rate = forced_image_rate(env);
+        kitty.remote_bw_bps = env
+            .var("TERMINAL_BROWSER_REMOTE_BW_BPS")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(DEFAULT_REMOTE_BYTES_PER_SEC);
+        kitty.remote_quant_bits = env
+            .var("TERMINAL_BROWSER_REMOTE_QUANT")
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .filter(|&v| matches!(v, 0 | 4 | 5))
+            .unwrap_or(DEFAULT_REMOTE_QUANT_BITS);
         kitty.cell = tty.cell();
         kitty.connect_herdr();
         match host {
@@ -221,6 +235,10 @@ impl Kitty {
             ready_at: None,
             shm_pool: None,
             frame_compress_bytes: 0,
+            remote_mode: false,
+            remote_bw_bps: DEFAULT_REMOTE_BYTES_PER_SEC,
+            remote_quant_bits: DEFAULT_REMOTE_QUANT_BITS,
+            quant_scratch: Vec::new(),
             overlay: present::Overlay::default(),
             flashes: present::Flashes::default(),
             terminal_id: NEXT_TERMINAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -462,12 +480,39 @@ impl Kitty {
         self.image_rate_override = bytes_per_sec;
     }
 
+    pub fn set_remote_mode(&mut self, on: bool) {
+        if self.remote_mode == on {
+            return;
+        }
+        self.remote_mode = on;
+        if !on {
+            self.quant_scratch.clear();
+            self.quant_scratch.shrink_to_fit();
+        }
+        pixel_core::logging::info(
+            "terminal",
+            format!(
+                "remote bandwidth mode {} (bw={:.0} B/s, quant={}bit)",
+                if on { "enabled" } else { "disabled" },
+                self.remote_bw_bps,
+                self.remote_quant_bits,
+            ),
+        );
+    }
+
     pub fn image_rate_limit(&self) -> Option<f32> {
-        match self.forced_image_rate {
+        let base = match self.forced_image_rate {
             Some(ForcedImageRate::Auto) => self.identity.image_bytes_per_sec(),
             Some(ForcedImageRate::Uncapped) => None,
             Some(ForcedImageRate::BytesPerSec(rate)) => Some(rate),
             None => self.image_rate_override.or_else(|| self.identity.image_bytes_per_sec()),
+        };
+        if self.remote_mode {
+            // Rex base64-expands SHM payloads by 4/3 on the wire, so convert wire budget to SHM payload bytes/s.
+            let remote_payload_bps = self.remote_bw_bps * 0.75;
+            Some(base.map_or(remote_payload_bps, |rate| rate.min(remote_payload_bps)))
+        } else {
+            base
         }
     }
 
@@ -709,6 +754,8 @@ const TRANSPORT_RETRY_GAP: Duration = Duration::from_secs(1);
 
 const FRAME_SLOTS: u64 = 8;
 pub const DEFAULT_CELL: (u32, u32) = (16, 34);
+const DEFAULT_REMOTE_BYTES_PER_SEC: f32 = 1_200_000.0;
+const DEFAULT_REMOTE_QUANT_BITS: u8 = 4;
 
 const EMBED_GATE_TICK: Duration = Duration::from_micros(20);
 
@@ -1015,6 +1062,73 @@ mod tests {
         assert_eq!(nearest_shape_ghostty_macos_draws("nesw-resize"), "ns-resize");
         assert_eq!(nearest_shape_ghostty_macos_draws("ew-resize"), "ew-resize");
         assert_eq!(nearest_shape_ghostty_macos_draws("pointer"), "pointer");
+    }
+
+    #[test]
+    fn remote_quantization_preserves_endpoints_and_alpha_and_shrinks_zlib() {
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let r = ((x * 4 + (y & 3)) & 0xff) as u8;
+                let g = ((y * 4 + (x & 3)) & 0xff) as u8;
+                let b = (((x + y) * 2) & 0xff) as u8;
+                let a = if x == 0 { 123 } else { 255 };
+                pixels.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        pixels[0..4].copy_from_slice(&[0, 255, 8, 77]);
+        pixels[4..8].copy_from_slice(&[9, 246, 255, 199]);
+
+        let mut q4 = Vec::new();
+        payload::quantize_rgba(&pixels, 4, &mut q4);
+        assert_eq!(&q4[0..4], &[0, 255, 0, 77], "4-bit preserves 0, 255, and alpha");
+        assert_eq!(&q4[4..8], &[17, 238, 255, 199]);
+        for (orig, quant) in pixels.chunks_exact(4).zip(q4.chunks_exact(4)) {
+            assert_eq!(quant[3], orig[3], "alpha must never be quantized");
+            for c in 0..3 {
+                assert!(orig[c].abs_diff(quant[c]) <= 9);
+            }
+        }
+
+        let mut q5 = Vec::new();
+        payload::quantize_rgba(&pixels, 5, &mut q5);
+        assert_eq!(&q5[0..4], &[0, 255, 8, 77]);
+        assert_eq!(q5[6], 255);
+        for (orig, quant) in pixels.chunks_exact(4).zip(q5.chunks_exact(4)) {
+            assert_eq!(quant[3], orig[3]);
+            for c in 0..3 {
+                assert!(orig[c].abs_diff(quant[c]) <= 5);
+            }
+        }
+
+        let raw_z = miniz_oxide::deflate::compress_to_vec_zlib(&pixels, 5);
+        let q4_z = miniz_oxide::deflate::compress_to_vec_zlib(&q4, 5);
+        assert!(q4_z.len() < raw_z.len(), "4-bit quantization should shrink zlib output ({} vs {})", q4_z.len(), raw_z.len());
+    }
+
+    #[test]
+    fn remote_mode_enables_image_rate_limit_suppresses_idle_flatten_and_accounts_shm_bytes() {
+        let mut kitty = Kitty::blank(Output::new(Box::new(io::sink()), None), Wrapper::None, None);
+        kitty.transport = FrameTransport::Shared;
+        kitty.present = Presenter::Patched;
+        kitty.compressed_shm = true;
+        kitty.patches.seed_idle_patches(20);
+        assert_eq!(kitty.image_rate_limit(), None);
+        assert!(kitty.idle_flatten_at().is_some());
+
+        kitty.set_remote_mode(true);
+        assert_eq!(kitty.image_rate_limit(), Some(DEFAULT_REMOTE_BYTES_PER_SEC * 0.75));
+        assert_eq!(kitty.idle_flatten_at(), None, "idle flatten should pause in remote mode");
+
+        let mut canvas = pixel_raster::Canvas::new(64, 64);
+        for (i, px) in canvas.pixels.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(i & 0xff) as u8, ((i >> 4) & 0xff) as u8, 42, 255]);
+        }
+        let mut out = Vec::new();
+        kitty.payload_bytes = 0;
+        let _ = kitty.draw_full(&canvas, &canvas.pixels, &[], &mut out).unwrap();
+        assert!(kitty.last_image_bytes() > 0 && kitty.last_image_bytes() < canvas.pixels.len());
+        kitty.payloads.remove_all();
     }
 }
 

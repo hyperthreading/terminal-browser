@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import net from "node:net";
 import path from "node:path";
 
@@ -266,9 +266,14 @@ class Session {
   private recordStarting = false;
   private readonly defaultUrl: string;
   private sessionHidden = false;
+  private remoteClient = false;
+  private remotePollTimer: ReturnType<typeof setInterval> | null = null;
+  private remotePollInFlight = false;
 
   constructor(ctx: SessionContext) {
     this.ctx = ctx;
+    const forcedRemote = ctx.env.TERMINAL_BROWSER_REMOTE ?? process.env.TERMINAL_BROWSER_REMOTE;
+    if (forcedRemote === "1" || forcedRemote === "true") this.remoteClient = true;
     this.defaultUrl = ctx.env.TERMINAL_BROWSER_START_PAGE === "1" ? START_URL : HOME_URL;
     const socket = ctx.env[TERMINAL_SOCKET_ENV];
     this.terminal = socket ? socketTerminal(socket) : detect(ctx.env);
@@ -355,6 +360,7 @@ class Session {
         // really?
         this.recalculateLayout();
         this.render();
+        this.pollRemoteClients();
       },
       onColors: () => this.render(),
       onFocus: (focused) => {
@@ -370,6 +376,7 @@ class Session {
     });
     this.settings.setNoSuper(!this.root.info.kittyKeyboard);
     this.applyRenderSettings();
+    this.startRemoteWatcher();
     this.settings.watch();
     this.recalculateLayout();
     this.tabs.create(this.fallbackState.url);
@@ -447,6 +454,7 @@ class Session {
   shutdown(code = 0) {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    this.stopRemoteWatcher();
     for (const record of this.records.values()) record.dispose();
     this.records.clear();
     this.shownRecord = null;
@@ -1114,15 +1122,70 @@ class Session {
   private applyRenderSettings() {
     const root = this.root;
     if (!root) return;
+    const configuredFps = maxFps(this.settings.get("render.fps"), displayHz());
+    const remoteFpsRaw = Number(
+      this.ctx.env.TERMINAL_BROWSER_REMOTE_FPS ?? process.env.TERMINAL_BROWSER_REMOTE_FPS,
+    );
+    const remoteFps = Number.isFinite(remoteFpsRaw) && remoteFpsRaw > 0 ? remoteFpsRaw : 30;
+    const effectiveFps = this.remoteClient
+      ? configuredFps > 0
+        ? Math.min(configuredFps, remoteFps)
+        : remoteFps
+      : configuredFps;
     const render = {
-      maxFps: maxFps(this.settings.get("render.fps"), displayHz()),
+      maxFps: effectiveFps,
       highlightTransmits: this.settings.get("render.transmitOutlines") === "on",
       frameEvents: this.settings.get("render.frameEvents") === "on",
       tiles: this.settings.get("render.tiles"),
       imageRate: imageRate(this.settings.get("render.imageRate")),
+      remoteMode: this.remoteClient,
     };
     root.setRender(render);
     root.setLogFile(this.settings.get("debug.logFile") === "on" ? ENGINE_LOG_FILE : null);
+  }
+
+  private remoteWatcherEnabled(): boolean {
+    const forced = this.ctx.env.TERMINAL_BROWSER_REMOTE ?? process.env.TERMINAL_BROWSER_REMOTE;
+    if (forced === "0" || forced === "false" || forced === "1" || forced === "true") return false;
+    return Boolean(this.ctx.env.REX_SESSION);
+  }
+
+  private pollRemoteClients() {
+    if (this.shuttingDown || this.remotePollInFlight || !this.remoteWatcherEnabled()) return;
+    const sessionId = this.ctx.env.REX_SESSION;
+    if (!sessionId) return;
+    const rexBin = this.ctx.env.REX_BIN_DIR
+      ? path.join(this.ctx.env.REX_BIN_DIR, "rex")
+      : "rex";
+    this.remotePollInFlight = true;
+    execFile(
+      rexBin,
+      ["client", "ls", "--json"],
+      { env: this.ctx.env, timeout: 1500, maxBuffer: 512 * 1024 },
+      (err, stdout) => {
+        this.remotePollInFlight = false;
+        if (this.shuttingDown || err) return;
+        const next = hasRemoteRexClient(stdout, sessionId);
+        if (next !== this.remoteClient) {
+          this.remoteClient = next;
+          this.applyRenderSettings();
+        }
+      },
+    );
+  }
+
+  private startRemoteWatcher() {
+    if (!this.remoteWatcherEnabled()) return;
+    this.pollRemoteClients();
+    this.remotePollTimer = setInterval(() => this.pollRemoteClients(), 3000);
+    this.remotePollTimer.unref?.();
+  }
+
+  private stopRemoteWatcher() {
+    if (this.remotePollTimer) {
+      clearInterval(this.remotePollTimer);
+      this.remotePollTimer = null;
+    }
   }
 
   private blurToOverlay() {
@@ -1770,6 +1833,33 @@ function rememberUrl(url: string) {
   try {
     setLastUrl(url);
   } catch { }
+}
+
+interface RexClientEntry {
+  connection_state?: string;
+  principal?: { transport?: string };
+  session_ids?: string[];
+}
+
+function hasRemoteRexClient(stdout: string, sessionId: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return false;
+  }
+  const clients: RexClientEntry[] = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray((parsed as { clients?: unknown })?.clients)
+      ? (parsed as { clients: RexClientEntry[] }).clients
+      : [];
+  return clients.some((client) => {
+    if (client.connection_state !== "connected") return false;
+    const transport = client.principal?.transport;
+    if (!transport || transport === "unix") return false;
+    if (!sessionId) return true;
+    return !Array.isArray(client.session_ids) || client.session_ids.includes(sessionId);
+  });
 }
 
 function embeddedAgent(url: string | undefined, token: string | undefined): EmbeddedAgent | null {

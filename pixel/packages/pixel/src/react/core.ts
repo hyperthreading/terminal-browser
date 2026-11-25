@@ -219,6 +219,7 @@ export interface RenderSettings {
   frameEvents?: boolean;
   tiles?: "auto" | "on" | "off";
   imageRate?: "auto" | number;
+  remoteMode?: boolean;
 }
 
 export interface PixelRoot {
@@ -833,7 +834,8 @@ export function createEngineRoot(options: EngineRootOptions, platform: RootPlatf
         settings.highlightTransmits !== undefined ||
         settings.frameEvents !== undefined ||
         settings.tiles !== undefined ||
-        settings.imageRate !== undefined
+        settings.imageRate !== undefined ||
+        settings.remoteMode !== undefined
       ) {
         bridge.push(APP_VIEW, {
           op: "presenter",
@@ -841,6 +843,7 @@ export function createEngineRoot(options: EngineRootOptions, platform: RootPlatf
           frameEvents: settings.frameEvents,
           tiles: settings.tiles,
           imageRate: settings.imageRate,
+          remoteMode: settings.remoteMode,
         });
       }
       bridge.flush();

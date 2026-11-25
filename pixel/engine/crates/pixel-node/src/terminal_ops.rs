@@ -31,6 +31,8 @@ enum TerminalOp {
         tiles: Option<Tiles>,
         #[serde(default)]
         image_rate: Option<ImageRate>,
+        #[serde(default)]
+        remote_mode: Option<bool>,
     },
 }
 
@@ -63,7 +65,7 @@ impl HostOps for TerminalOps {
             return false;
         };
         match op {
-            TerminalOp::Presenter { highlight_transmits, frame_events, tiles, image_rate } => {
+            TerminalOp::Presenter { highlight_transmits, frame_events, tiles, image_rate, remote_mode } => {
                 if let Some(on) = highlight_transmits
                     && let Some(terminal) = terminal(engine)
                 {
@@ -92,6 +94,11 @@ impl HostOps for TerminalOps {
                         terminal.set_frame_events(font);
                     }
                     pixel_core::logging::info("engine", if on { "showing presenter events on screen" } else { "presenter events hidden" });
+                }
+                if let Some(on) = remote_mode
+                    && let Some(terminal) = terminal(engine)
+                {
+                    terminal.set_remote_mode(on);
                 }
             }
             TerminalOp::Retarget { tty, wrapper, host } => replies.push(retarget(engine, tty, wrapper, host).to_string()),
@@ -122,12 +129,13 @@ mod tests {
 
     #[test]
     fn presenter_reads_camel_cased_fields_and_leaves_missing_ones_unset() {
-        let op: TerminalOp = serde_json::from_str(r#"{"op":"presenter","highlightTransmits":true}"#).unwrap();
-        let TerminalOp::Presenter { highlight_transmits, frame_events, .. } = op else {
+        let op: TerminalOp = serde_json::from_str(r#"{"op":"presenter","highlightTransmits":true,"remoteMode":true}"#).unwrap();
+        let TerminalOp::Presenter { highlight_transmits, frame_events, remote_mode, .. } = op else {
             panic!("parsed as another op");
         };
         assert_eq!(highlight_transmits, Some(true));
         assert_eq!(frame_events, None);
+        assert_eq!(remote_mode, Some(true));
     }
 
     #[test]

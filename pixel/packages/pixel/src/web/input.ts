@@ -147,6 +147,9 @@ export class PageInput {
     if (ticksX === 0 && ticksY === 0) return;
     const { x, y } = this.wheelPoint(event, this.target.scale());
     const step = WHEEL_DETENT_PX;
+    const instant =
+      process.env.TERMINAL_BROWSER_INSTANT_WHEEL_TICKS === "1" ||
+      (process.platform === "darwin" && process.env.TERMINAL_BROWSER_INSTANT_WHEEL_TICKS !== "0");
     this.send({
       type: "mouseWheel",
       x,
@@ -155,7 +158,7 @@ export class PageInput {
       deltaY: ticksY * step,
       wheelTicksX: ticksX,
       wheelTicksY: ticksY,
-      hasPreciseScrollingDeltas: false,
+      hasPreciseScrollingDeltas: instant,
       canScroll: true,
       modifiers: this.pointerModifiers(event.mods),
     });

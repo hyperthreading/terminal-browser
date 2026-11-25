@@ -7,6 +7,44 @@ const HANDOFF_STALE_AFTER: Duration = Duration::from_secs(3);
 const HANDOFF_MAX_PENDING: usize = 4096;
 const MIN_COMPRESSED_SHM_BYTES: usize = 1024;
 
+const fn make_quant_lut(levels: u32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let max_step = levels - 1;
+    let mut i = 0u32;
+    while i < 256 {
+        let q = (i * max_step + 127) / 255;
+        lut[i as usize] = ((q * 255 + max_step / 2) / max_step) as u8;
+        i += 1;
+    }
+    lut
+}
+
+const QUANT_4BIT_LUT: [u8; 256] = make_quant_lut(16);
+const QUANT_5BIT_LUT: [u8; 256] = make_quant_lut(32);
+
+pub(crate) fn quantize_rgba(pixels: &[u8], bits: u8, out: &mut Vec<u8>) {
+    let lut: &[u8; 256] = match bits {
+        4 => &QUANT_4BIT_LUT,
+        5 => &QUANT_5BIT_LUT,
+        _ => {
+            out.clear();
+            out.extend_from_slice(pixels);
+            return;
+        }
+    };
+    out.clear();
+    out.resize(pixels.len(), 0);
+    let (dst_chunks, dst_rem) = out.as_chunks_mut::<4>();
+    let (src_chunks, src_rem) = pixels.as_chunks::<4>();
+    for (dst, src) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        dst[0] = lut[src[0] as usize];
+        dst[1] = lut[src[1] as usize];
+        dst[2] = lut[src[2] as usize];
+        dst[3] = src[3];
+    }
+    dst_rem.copy_from_slice(src_rem);
+}
+
 pub(super) enum Payload {
     Shm(String),
     File(std::path::PathBuf),
@@ -118,7 +156,7 @@ impl Kitty {
     }
 
     fn shared_compression_level(&self, len: usize) -> u8 {
-        if len <= 256 * 1024 || (len <= 768 * 1024 && self.frame_compress_bytes <= 256 * 1024) {
+        if self.remote_mode || len <= 256 * 1024 || (len <= 768 * 1024 && self.frame_compress_bytes <= 256 * 1024) {
             5
         } else {
             1
@@ -128,11 +166,22 @@ impl Kitty {
     fn hand_off_shared_upload(&mut self, pixels: &[u8]) -> io::Result<(String, Option<usize>)> {
         if self.compresses_shared_upload(pixels.len()) {
             let level = self.shared_compression_level(pixels.len());
+            let quant_bits = if self.remote_mode { self.remote_quant_bits } else { 0 };
             self.frame_compress_bytes = self.frame_compress_bytes.saturating_add(pixels.len());
             let compressed = pixel_core::profiler::span_arg("kitty.compress_shm", Some(pixels.len() as u64), || {
-                miniz_oxide::deflate::compress_to_vec_zlib(pixels, level)
+                if quant_bits > 0 {
+                    quantize_rgba(pixels, quant_bits, &mut self.quant_scratch);
+                    miniz_oxide::deflate::compress_to_vec_zlib(&self.quant_scratch, level)
+                } else {
+                    miniz_oxide::deflate::compress_to_vec_zlib(pixels, level)
+                }
             });
-            if compressed.len() <= pixels.len() - pixels.len() / 4 {
+            let worth_compressing = if self.remote_mode {
+                compressed.len() < pixels.len()
+            } else {
+                compressed.len() <= pixels.len() - pixels.len() / 4
+            };
+            if worth_compressing {
                 return Ok((self.hand_off_shm(&compressed)?, Some(compressed.len())));
             }
         }
