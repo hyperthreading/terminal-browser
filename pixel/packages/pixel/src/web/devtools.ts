@@ -23,6 +23,7 @@ export class DevtoolsWindow {
   private colorScheme: ColorScheme;
   private visible = true;
   private focused = false;
+  private focusPending: Promise<void> | null = null;
   private wholeSurfaceNext = true;
   private readonly bitmaps: BitmapPresenter;
   private cdpAttached = false;
@@ -211,18 +212,30 @@ export class DevtoolsWindow {
     }
   }
 
-  focus() {
-    if (this.focused || this.destroyed) return;
+  focus(): Promise<void> | undefined {
+    if (this.destroyed) return;
+    if (this.focused) return this.focusPending ?? undefined;
     this.focused = true;
     this.window.focus();
     this.window.webContents.focus();
-    void this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+    const pending = this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true })
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.focusPending === pending) this.focusPending = null;
+      });
+    this.focusPending = pending;
+    return pending;
   }
 
   blur() {
     if (!this.focused || this.destroyed) return;
     this.focused = false;
+    this.focusPending = null;
     this.input.releaseKeys();
+    this.input.releaseModifiers();
     this.window.blurWebView();
     void this.cdp("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
   }

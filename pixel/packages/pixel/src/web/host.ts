@@ -94,6 +94,7 @@ export class PageHost {
   private stopped = false;
   private stopWatchingFrameRate?: () => void;
   private contentFocused = false;
+  private focusPending: Promise<void> | null = null;
   private readonly input: PageInput;
   private readonly clipboardRead: boolean;
   private background: string;
@@ -400,11 +401,17 @@ export class PageHost {
   focusContent(): Promise<void> | undefined {
     if (this.stopped) return;
     this.blurDevtools();
-    if (this.contentFocused) return;
+    if (this.contentFocused) return this.focusPending ?? undefined;
     this.window.focus();
     this.window.webContents.focus();
     this.contentFocused = true;
-    return this.setFocusEmulation(true).catch(() => {});
+    const pending = this.setFocusEmulation(true)
+      .catch(() => {})
+      .finally(() => {
+        if (this.focusPending === pending) this.focusPending = null;
+      });
+    this.focusPending = pending;
+    return pending;
   }
 
   openDevtools(surface: Surface, layout: SurfaceLayout, dock: DevtoolsDock) {
@@ -458,8 +465,10 @@ export class PageHost {
   blurContent() {
     if (!this.contentFocused) return;
     this.input.releaseKeys();
+    this.input.releaseModifiers();
     this.window.blurWebView();
     this.contentFocused = false;
+    this.focusPending = null;
     void this.setFocusEmulation(false).catch(() => {});
   }
 
@@ -504,7 +513,9 @@ export class PageHost {
   setActive(active: boolean) {
     if (!active) {
       this.blurContent();
+      this.blurDevtools();
       this.input.releaseModifiers();
+      this.popup?.input.releaseModifiers();
     }
   }
 
