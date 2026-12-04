@@ -26,6 +26,7 @@ export class PopupWindow {
   private visible = true;
   private terminalVisible = true;
   private focused = false;
+  private focusPending: Promise<void> | null = null;
   private cdpAttached = false;
   private destroyed = false;
 
@@ -164,14 +165,21 @@ export class PopupWindow {
   }
 
   private focus(): Promise<void> | undefined {
-    if (this.focused || this.destroyed) return;
+    if (this.destroyed) return;
+    if (this.focused) return this.focusPending ?? undefined;
     this.focused = true;
     this.window.focus();
     this.window.webContents.focus();
-    return this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).then(
-      () => undefined,
-      () => undefined,
-    );
+    const pending = this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true })
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.focusPending === pending) this.focusPending = null;
+      });
+    this.focusPending = pending;
+    return pending;
   }
 
   private async attachCdp() {

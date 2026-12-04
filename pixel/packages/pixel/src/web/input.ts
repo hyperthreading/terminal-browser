@@ -27,8 +27,8 @@ export class PageInput {
   private readonly target: InputTarget;
   private lastX = 0;
   private lastY = 0;
-  private lastSentX = 0;
-  private lastSentY = 0;
+  private lastSentX: number | null = null;
+  private lastSentY: number | null = null;
   private pressed = new Set<"left" | "middle" | "right">();
   private click = { button: "none", at: 0, x: 0, y: 0, count: 0 };
   private activeClickCount = 1;
@@ -37,6 +37,7 @@ export class PageInput {
   private sentKeys = new Set<string>();
   private superHeld = false;
   private gate: Promise<void> | null = null;
+  private focusPending: Promise<void> | null = null;
   private held: Delivery[] = [];
   private releasing = false;
 
@@ -58,7 +59,17 @@ export class PageInput {
 
   private syncFocus() {
     const pending = this.target.focus();
-    if (pending) this.holdUntil(pending);
+    if (!pending || pending === this.focusPending) return;
+    this.focusPending = pending;
+    this.holdUntil(pending);
+    void pending.then(
+      () => {
+        if (this.focusPending === pending) this.focusPending = null;
+      },
+      () => {
+        if (this.focusPending === pending) this.focusPending = null;
+      },
+    );
   }
 
   private deliver(delivery: Delivery) {
@@ -85,18 +96,22 @@ export class PageInput {
 
   private send(event: SendableInputEvent) {
     const contents = this.target.contents();
-    this.deliver(() => contents.sendInputEvent(event));
+    this.deliver(() => {
+      if (!contents.isDestroyed?.()) contents.sendInputEvent(event);
+    });
   }
 
   releaseModifiers() {
     this.superHeld = false;
+    this.pressed.clear();
   }
 
   private rememberModifiers(event: EngineKeyEvent) {
-    this.superHeld =
-      event.key === "leftsuper" || event.key === "rightsuper"
-        ? event.kind !== "release"
-        : !!event.mods.super;
+    if (event.key === "leftsuper" || event.key === "rightsuper") {
+      this.superHeld = event.kind !== "release";
+    } else if (!event.mods.super) {
+      this.superHeld = false;
+    }
   }
 
   private pointerModifiers(mods: PointerEvent["mods"]) {
@@ -114,10 +129,17 @@ export class PageInput {
     if (event.kind === "down" && button) {
       this.pressed.add(button);
       this.activeClickCount = this.nextClickCount(button, x, y);
+    } else if (event.kind === "up") {
+      if (button) this.pressed.delete(button);
+      else this.pressed.clear();
+    } else if (event.kind === "move" && !button) {
+      this.pressed.clear();
     }
-    if (event.kind === "up" && button) this.pressed.delete(button);
     const modifiers = this.pointerModifiers(event.mods);
     for (const pressed of this.pressed) modifiers.push(`${pressed}buttondown`);
+    const movementX = this.lastSentX === null ? 0 : x - this.lastSentX;
+    const movementY = this.lastSentY === null ? 0 : y - this.lastSentY;
+    // Chromium computes mousemove deltas from screen coordinates; without globalX/Y they stay 0.
     this.send({
       type:
         event.kind === "down"
@@ -127,8 +149,10 @@ export class PageInput {
             : "mouseMove",
       x,
       y,
-      movementX: x - this.lastSentX,
-      movementY: y - this.lastSentY,
+      globalX: x,
+      globalY: y,
+      movementX,
+      movementY,
       button,
       clickCount: event.kind === "move" ? 0 : this.activeClickCount,
       modifiers,
@@ -171,6 +195,8 @@ export class PageInput {
       type: "mouseWheel",
       x,
       y,
+      globalX: x,
+      globalY: y,
       deltaX,
       deltaY,
       wheelTicksX: deltaX / 40,
@@ -195,6 +221,8 @@ export class PageInput {
       type: "mouseWheel",
       x,
       y,
+      globalX: x,
+      globalY: y,
       deltaX: ticksX * step,
       deltaY: ticksY * step,
       wheelTicksX: ticksX,
@@ -213,6 +241,8 @@ export class PageInput {
       type: "mouseWheel",
       x,
       y,
+      globalX: x,
+      globalY: y,
       deltaX: 0,
       deltaY: 100 * Math.log(pinchScale),
       wheelTicksX: 0,
