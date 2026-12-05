@@ -1661,7 +1661,9 @@ fn parse_kitty_key(params: &[u8]) -> KeyEvent {
         && code > 0x7f
         && !(57344..=63743).contains(&code)
     {
-        subparam(params, 0, 2).unwrap_or(code)
+        subparam(params, 0, 2)
+            .or_else(|| hangul_jamo_to_qwerty(code))
+            .unwrap_or(code)
     } else {
         code
     };
@@ -1671,6 +1673,39 @@ fn parse_kitty_key(params: &[u8]) -> KeyEvent {
         kind,
         text: associated_text(params),
     }
+}
+
+fn hangul_jamo_to_qwerty(code: u32) -> Option<u32> {
+    let ascii = match char::from_u32(code)? {
+        'ㅂ' | 'ㅃ' => b'q',
+        'ㅈ' | 'ㅉ' => b'w',
+        'ㄷ' | 'ㄸ' => b'e',
+        'ㄱ' | 'ㄲ' => b'r',
+        'ㅅ' | 'ㅆ' => b't',
+        'ㅛ' => b'y',
+        'ㅕ' => b'u',
+        'ㅑ' => b'i',
+        'ㅐ' | 'ㅒ' => b'o',
+        'ㅔ' | 'ㅖ' => b'p',
+        'ㅁ' => b'a',
+        'ㄴ' => b's',
+        'ㅇ' => b'd',
+        'ㄹ' => b'f',
+        'ㅎ' => b'g',
+        'ㅗ' => b'h',
+        'ㅓ' => b'j',
+        'ㅏ' => b'k',
+        'ㅣ' => b'l',
+        'ㅋ' => b'z',
+        'ㅌ' => b'x',
+        'ㅊ' => b'c',
+        'ㅍ' => b'v',
+        'ㅠ' => b'b',
+        'ㅜ' => b'n',
+        'ㅡ' => b'm',
+        _ => return None,
+    };
+    Some(u32::from(ascii))
 }
 
 fn key_from_codepoint(code: u32) -> Key {
@@ -2585,6 +2620,26 @@ mod tests {
                 text: Some(text),
             }) if text == "ㄲ"
         ));
+        let cmd_l_no_base = b"\x1b[12643;9u";
+        assert_eq!(
+            parse_event(cmd_l_no_base),
+            Some((key_mods(Key::Char('l'), SUPER), cmd_l_no_base.len()))
+        );
+        let cmd_shift_o_no_base = b"\x1b[12626;10u";
+        assert_eq!(
+            parse_event(cmd_shift_o_no_base),
+            Some((
+                key_mods(
+                    Key::Char('o'),
+                    Mods {
+                        shift: true,
+                        sup: true,
+                        ..Mods::default()
+                    }
+                ),
+                cmd_shift_o_no_base.len()
+            ))
+        );
         assert_eq!(
             parse_event("한".as_bytes()),
             Some((key(Key::Char('한')), 3))
