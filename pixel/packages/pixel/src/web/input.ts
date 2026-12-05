@@ -1,6 +1,7 @@
 import { clipboard, ClipboardItem, nativeImage } from "electron";
 import type { WebContents } from "electron";
 import type { EngineKeyEvent, PasteEvent, PastedImage, PointerEvent, WheelEvent } from "../react";
+import { isNativeInputFocused } from "./browser-session";
 import { HangulComposer, isHangulJamo } from "./hangul";
 
 export interface InputTarget {
@@ -285,11 +286,7 @@ export class PageInput {
             await this.target.cdp("Input.insertText", { text: step.commit });
           }
           if (step.composing) {
-            await this.target.cdp("Input.imeSetComposition", {
-              text: step.composing,
-              selectionStart: step.composing.length,
-              selectionEnd: step.composing.length,
-            });
+            await this.setComposition(step.composing);
           }
         });
         return;
@@ -303,13 +300,7 @@ export class PageInput {
       ) {
         this.syncFocus();
         const next = this.hangul.backspace();
-        this.queueInput(() =>
-          this.target.cdp("Input.imeSetComposition", {
-            text: next ?? "",
-            selectionStart: next ? next.length : 0,
-            selectionEnd: next ? next.length : 0,
-          }),
-        );
+        this.queueInput(() => this.setComposition(next ?? ""));
         return;
       }
       if (this.hangul.isComposing()) {
@@ -450,6 +441,22 @@ export class PageInput {
       if (!event.mods.ctrl && !event.mods.super && !event.mods.alt) {
         this.dispatch("Input.dispatchKeyEvent", { type: "char", text: "\r", ...base });
       }
+    });
+  }
+
+  private setComposition(text: string) {
+    if (!text) {
+      return this.target.cdp("Input.imeSetComposition", {
+        text: "",
+        selectionStart: 0,
+        selectionEnd: 0,
+      });
+    }
+    const select = isNativeInputFocused(this.target.contents());
+    return this.target.cdp("Input.imeSetComposition", {
+      text,
+      selectionStart: select ? 0 : text.length,
+      selectionEnd: text.length,
     });
   }
 

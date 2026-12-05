@@ -9,6 +9,7 @@ Module._load = function (request, ...rest) {
 };
 
 const { PageInput } = require("../dist/web/input.js");
+const { setNativeInputFocused } = require("../dist/web/browser-session.js");
 
 const mods = { shift: false, alt: false, ctrl: false, super: false };
 
@@ -493,4 +494,37 @@ test("Hangul composition commits before pointer down, Enter, and releaseModifier
   input.releaseModifiers();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls.at(-1), ["cdp", "Input.insertText", { text: "아" }]);
+});
+
+test("native input focus selects the composing syllable so ::selection replaces Chromium's yellow highlight", async () => {
+  const { calls, target } = fakeTarget();
+  const input = new PageInput(target);
+
+  input.key({ key: "ㅎ", kind: "press", text: "ㅎ", mods });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls.at(-1), [
+    "cdp",
+    "Input.imeSetComposition",
+    { text: "ㅎ", selectionStart: 1, selectionEnd: 1 },
+  ]);
+
+  calls.length = 0;
+  setNativeInputFocused(target.contents(), true);
+  input.key({ key: "ㅏ", kind: "press", text: "ㅏ", mods });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls.at(-1), [
+    "cdp",
+    "Input.imeSetComposition",
+    { text: "하", selectionStart: 0, selectionEnd: 1 },
+  ]);
+
+  calls.length = 0;
+  setNativeInputFocused(target.contents(), false);
+  input.key({ key: "ㄴ", kind: "press", text: "ㄴ", mods });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls.at(-1), [
+    "cdp",
+    "Input.imeSetComposition",
+    { text: "한", selectionStart: 1, selectionEnd: 1 },
+  ]);
 });
