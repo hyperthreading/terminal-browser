@@ -159,6 +159,13 @@ impl Engine {
             }
         }
         if self.dispatch_node_key(&key, out) {
+            if self.defaults.replaying() == Some(true)
+                && !key.key.is_modifier()
+                && let Some((view, focus)) = self.live_focus()
+                && let Some(input) = self.comp.views[view].tree.input_mut(focus)
+            {
+                input.commit_composition();
+            }
             return Ok(());
         }
         let focused = self.live_focus().and_then(|(view, id)| {

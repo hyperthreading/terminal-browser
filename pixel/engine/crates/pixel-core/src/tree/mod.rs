@@ -653,6 +653,7 @@ impl Tree {
             if let Some(prev) = self.focus
                 && let Some(input) = self.input_mut(prev)
             {
+                input.commit_composition();
                 input.set_scroll_x(0.0);
             }
             self.move_focus(id);

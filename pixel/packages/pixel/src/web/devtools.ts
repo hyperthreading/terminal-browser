@@ -241,12 +241,18 @@ export class DevtoolsWindow {
 
   blur() {
     if (!this.focused || this.destroyed) return;
+    const committed = this.input.commitComposition();
     this.focused = false;
     this.focusPending = null;
     this.input.releaseKeys();
     this.input.releaseModifiers();
-    this.window.blurWebView();
-    void this.cdp("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+    const finishBlur = () => {
+      if (this.destroyed || this.focused) return;
+      this.window.blurWebView();
+      void this.cdp("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+    };
+    if (committed) void committed.then(finishBlur);
+    else finishBlur();
   }
 
   close() {

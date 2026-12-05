@@ -1,6 +1,7 @@
 import { clipboard, ClipboardItem, nativeImage } from "electron";
 import type { WebContents } from "electron";
 import type { EngineKeyEvent, PasteEvent, PastedImage, PointerEvent, WheelEvent } from "../react";
+import { HangulComposer, isHangulJamo } from "./hangul";
 
 export interface InputTarget {
   contents(): WebContents;
@@ -40,6 +41,7 @@ export class PageInput {
   private focusPending: Promise<void> | null = null;
   private held: Delivery[] = [];
   private releasing = false;
+  private readonly hangul = new HangulComposer();
 
   constructor(target: InputTarget) {
     this.target = target;
@@ -94,6 +96,16 @@ export class PageInput {
     }
   }
 
+  private queueInput(task: () => Promise<unknown>): Promise<void> {
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    this.held.push(() => attempt(task).finally(resolveDone));
+    void this.release();
+    return done;
+  }
+
   private send(event: SendableInputEvent) {
     const contents = this.target.contents();
     this.deliver(() => {
@@ -101,7 +113,14 @@ export class PageInput {
     });
   }
 
+  commitComposition(): Promise<void> | null {
+    const text = this.hangul.flush();
+    if (!text) return null;
+    return this.queueInput(() => this.target.cdp("Input.insertText", { text }));
+  }
+
   releaseModifiers() {
+    this.commitComposition();
     this.superHeld = false;
     this.pressed.clear();
   }
@@ -120,6 +139,7 @@ export class PageInput {
 
   pointer(event: PointerEvent) {
     this.syncFocus();
+    if (event.kind === "down") this.commitComposition();
     const scale = this.target.scale();
     const x = Math.max(0, Math.round(event.x / scale));
     const y = Math.max(0, Math.round(event.y / scale));
@@ -255,6 +275,48 @@ export class PageInput {
 
   key(event: EngineKeyEvent) {
     this.rememberModifiers(event);
+    if (event.kind !== "release" && !isModifierKey(event.key)) {
+      const jamo = jamoFromEvent(event);
+      if (jamo) {
+        this.syncFocus();
+        const step = this.hangul.feed(jamo);
+        this.queueInput(async () => {
+          if (step.commit) {
+            await this.target.cdp("Input.insertText", { text: step.commit });
+          }
+          if (step.composing) {
+            await this.target.cdp("Input.imeSetComposition", {
+              text: step.composing,
+              selectionStart: step.composing.length,
+              selectionEnd: step.composing.length,
+            });
+          }
+        });
+        return;
+      }
+      if (
+        event.key === "backspace" &&
+        !event.mods.ctrl &&
+        !event.mods.super &&
+        !event.mods.alt &&
+        this.hangul.isComposing()
+      ) {
+        this.syncFocus();
+        const next = this.hangul.backspace();
+        this.queueInput(() =>
+          this.target.cdp("Input.imeSetComposition", {
+            text: next ?? "",
+            selectionStart: next ? next.length : 0,
+            selectionEnd: next ? next.length : 0,
+          }),
+        );
+        return;
+      }
+      if (this.hangul.isComposing()) {
+        this.syncFocus();
+        this.commitComposition();
+      }
+    }
     if (event.key === "enter") {
       this.dispatchEnter(event);
       return;
@@ -266,16 +328,24 @@ export class PageInput {
     }
     const keyCode = electronKey(event.key);
     if (event.kind === "release") {
-      if (!keyCode || !this.sentKeys.delete(event.key)) return;
+      if (!keyCode) return;
+      const releaseKey = this.sentKeys.delete(event.key)
+        ? event.key
+        : event.key.length === 1 && this.sentKeys.delete(event.key.toUpperCase())
+          ? event.key.toUpperCase()
+          : null;
+      if (!releaseKey) return;
       const modifiers = this.modifiers(event.mods);
       if (event.key.startsWith("left")) modifiers.push("left");
       if (event.key.startsWith("right")) modifiers.push("right");
-      this.send({ type: "keyUp", keyCode, modifiers });
+      this.send({ type: "keyUp", keyCode: electronKey(releaseKey) ?? keyCode, modifiers });
       return;
     }
     this.syncFocus();
     if (!keyCode) {
-      if (event.text) this.dispatchText(event.text);
+      if (event.text && !event.mods.ctrl && !event.mods.super) {
+        this.dispatchText(event.text);
+      }
       return;
     }
     const modifiers = this.modifiers(event.mods);
@@ -292,6 +362,7 @@ export class PageInput {
 
   paste(text: string) {
     this.syncFocus();
+    this.commitComposition();
     this.deliver(() => this.pasteText(text));
   }
 
@@ -313,6 +384,7 @@ export class PageInput {
   pasteEvent(event: PasteEvent) {
     const { image, path, text } = event;
     this.syncFocus();
+    this.commitComposition();
     if (image) this.deliver(() => this.pasteImage(image));
     else if (path) this.deliver(() => this.pasteFile(path, text));
     else this.deliver(() => this.pasteText(text));
@@ -382,7 +454,7 @@ export class PageInput {
   }
 
   private dispatchText(text: string) {
-    this.deliver(() => this.dispatch("Input.insertText", { text }));
+    this.queueInput(() => this.target.cdp("Input.insertText", { text }));
   }
 
   private dispatch(method: string, params: Record<string, unknown>) {
@@ -549,6 +621,25 @@ function controlEditingCommands(event: EngineKeyEvent): string[] | null {
   }
 }
 
+function isModifierKey(key: string): boolean {
+  return (
+    key === "leftshift" ||
+    key === "rightshift" ||
+    key === "leftcontrol" ||
+    key === "rightcontrol" ||
+    key === "leftalt" ||
+    key === "rightalt" ||
+    key === "leftsuper" ||
+    key === "rightsuper"
+  );
+}
+
+function jamoFromEvent(event: EngineKeyEvent): string | null {
+  if (event.mods.ctrl || event.mods.super || event.mods.alt) return null;
+  const candidate = event.text ? event.text : event.key;
+  return candidate.length === 1 && isHangulJamo(candidate) ? candidate : null;
+}
+
 export function electronKey(key: string) {
   const special: Record<string, string> = {
     enter: "return",
@@ -575,5 +666,6 @@ export function electronKey(key: string) {
     rightsuper: "meta",
   };
   if (key === "unknown") return null;
-  return special[key] ?? key;
+  if (special[key]) return special[key];
+  return /^[\x20-\x7e]$/.test(key) || /^f([1-9]|1[0-9]|2[0-4])$/.test(key) ? key : null;
 }

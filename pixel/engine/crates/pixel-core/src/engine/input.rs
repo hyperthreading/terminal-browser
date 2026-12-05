@@ -196,6 +196,9 @@ impl Engine {
         id: NodeId,
         out: &mut Vec<EngineEvent>,
     ) -> io::Result<()> {
+        if let Some(input) = self.comp.views[view].tree.input_mut(id) {
+            input.commit_composition();
+        }
         let text = self.comp.views[view]
             .tree
             .input_text(id)

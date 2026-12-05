@@ -66,6 +66,22 @@ pub enum Key {
     Unknown,
 }
 
+impl Key {
+    pub fn is_modifier(self) -> bool {
+        matches!(
+            self,
+            Self::LeftShift
+                | Self::LeftControl
+                | Self::LeftAlt
+                | Self::LeftSuper
+                | Self::RightShift
+                | Self::RightControl
+                | Self::RightAlt
+                | Self::RightSuper
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mouse {
     pub kind: MouseKind,

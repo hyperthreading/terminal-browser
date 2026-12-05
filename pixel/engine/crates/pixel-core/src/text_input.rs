@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+use crate::hangul::{self, HangulComposer};
 use crate::text_metrics::{char_advance, measure_marked};
 use crate::selection::{
     ClickGesture, ClickTracker, line_end, line_range_at, line_start, next_char, next_word_boundary,
@@ -241,11 +242,31 @@ pub struct TextInput {
     selecting: bool,
     marks: Vec<Mark>,
     scroll_x: f32,
+    hangul: HangulComposer,
+    composing: Option<Range<usize>>,
     pub single_line: bool,
 }
 
 fn is_line_break(c: char) -> bool {
     matches!(c, '\r' | '\n')
+}
+
+fn jamo_from_key(key: &KeyEvent) -> Option<char> {
+    if key.mods.ctrl || key.mods.sup || key.mods.alt {
+        return None;
+    }
+    let ch = match key.text.as_deref() {
+        Some(text) => {
+            let mut chars = text.chars();
+            let first = chars.next()?;
+            chars.next().is_none().then_some(first)?
+        }
+        None => match key.key {
+            Key::Char(c) => c,
+            _ => return None,
+        },
+    };
+    hangul::is_jamo(ch).then_some(ch)
 }
 
 impl TextInput {
@@ -287,6 +308,7 @@ impl TextInput {
     }
 
     pub fn insert(&mut self, s: &str) {
+        self.commit_composition();
         if s.contains(MARK_CHAR) || (self.single_line && s.contains(is_line_break)) {
             let sanitized: String = s
                 .chars()
@@ -319,7 +341,112 @@ impl TextInput {
         }
     }
 
+    pub fn commit_composition(&mut self) {
+        self.hangul.reset();
+        self.composing = None;
+    }
+
+    fn feed_hangul(&mut self, ch: char) {
+        let step = self.hangul.feed(ch);
+        let mut buf = [0u8; 4];
+        if let Some(committed) = step.commit {
+            let text = committed.encode_utf8(&mut buf);
+            if let Some(range) = self.composing.take() {
+                self.replace_composing(range, text);
+            } else {
+                let caret = self.cursor..self.cursor;
+                let range = self.selection().unwrap_or(caret);
+                let kind = if range.is_empty() {
+                    EditKind::Typing
+                } else {
+                    EditKind::Other
+                };
+                self.splice(range, text, kind);
+            }
+        }
+        if let Some(composing) = step.composing {
+            let text = composing.encode_utf8(&mut buf);
+            if let Some(range) = self.composing.take() {
+                let start = range.start;
+                self.replace_composing(range, text);
+                self.composing = Some(start..self.cursor);
+            } else {
+                let caret = self.cursor..self.cursor;
+                let range = self.selection().unwrap_or(caret);
+                let start = range.start;
+                let kind = if range.is_empty() {
+                    EditKind::Typing
+                } else {
+                    EditKind::Other
+                };
+                self.splice(range, text, kind);
+                self.composing = Some(start..self.cursor);
+            }
+        }
+    }
+
+    fn backspace_hangul(&mut self) -> bool {
+        let Some(next) = self.hangul.backspace() else {
+            return false;
+        };
+        let Some(range) = self.composing.take() else {
+            return false;
+        };
+        match next {
+            Some(ch) => {
+                let mut buf = [0u8; 4];
+                let start = range.start;
+                self.replace_composing(range, ch.encode_utf8(&mut buf));
+                self.composing = Some(start..self.cursor);
+            }
+            None => {
+                self.replace_composing(range, "");
+            }
+        }
+        true
+    }
+
+    fn replace_composing(&mut self, range: Range<usize>, replacement: &str) {
+        let mut removed_marks = Vec::new();
+        self.remap_marks(
+            range.start,
+            range.len(),
+            replacement.len(),
+            &mut removed_marks,
+            &mut Vec::new(),
+        );
+        let removed = self.text[range.clone()].to_string();
+        self.text.replace_range(range.clone(), replacement);
+        self.cursor = range.start + replacement.len();
+        self.anchor = None;
+        self.goal_x = None;
+        self.redo.clear();
+        if let Some(prev) = self.undo.back_mut()
+            && prev.at + prev.inserted.len() == range.end
+            && prev.inserted.len() >= range.len()
+        {
+            let keep = prev.inserted.len() - range.len();
+            prev.inserted.truncate(keep);
+            prev.inserted.push_str(replacement);
+            if prev.inserted.is_empty() && prev.removed.is_empty() && prev.removed_marks.is_empty() {
+                self.undo.pop_back();
+            }
+            return;
+        }
+        self.record(Edit {
+            at: range.start,
+            removed,
+            inserted: replacement.to_string(),
+            cursor_before: range.end,
+            anchor_before: None,
+            kind: EditKind::Other,
+            removed_marks,
+            inserted_marks: Vec::new(),
+        });
+    }
+
     pub fn insert_mark(&mut self, id: u64, offset: Option<usize>) {
+        self.commit_composition();
         if self.marks.iter().any(|m| m.id == id) {
             return;
         }
@@ -353,6 +480,7 @@ impl TextInput {
     }
 
     pub fn remove_mark(&mut self, id: u64) {
+        self.commit_composition();
         let Some(mark) = self.marks.iter().find(|m| m.id == id) else {
             return;
         };
@@ -375,6 +503,7 @@ impl TextInput {
     }
 
     pub fn insert_rich(&mut self, text: &str, marks: &[(usize, String)], first_id: u64) {
+        self.commit_composition();
         if self.single_line && text.contains(is_line_break) {
             let kept: String = text.chars().filter(|&c| !is_line_break(c)).collect();
             let marks: Vec<(usize, String)> = marks
@@ -462,6 +591,7 @@ impl TextInput {
     }
 
     pub fn delete_selection(&mut self) -> bool {
+        self.commit_composition();
         let Some(range) = self.selection() else {
             self.anchor = None;
             return false;
@@ -471,6 +601,7 @@ impl TextInput {
     }
 
     pub fn delete_backward(&mut self, granularity: Granularity) {
+        self.commit_composition();
         if self.delete_selection() {
             return;
         }
@@ -484,6 +615,7 @@ impl TextInput {
     }
 
     pub fn delete_forward(&mut self, granularity: Granularity) {
+        self.commit_composition();
         if self.delete_selection() {
             return;
         }
@@ -558,6 +690,7 @@ impl TextInput {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.commit_composition();
         let Some(mut edit) = self.undo.pop_back() else {
             return false;
         };
@@ -582,6 +715,7 @@ impl TextInput {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.commit_composition();
         let Some(mut edit) = self.redo.pop() else {
             return false;
         };
@@ -679,6 +813,7 @@ impl TextInput {
     }
 
     pub fn select_all(&mut self) {
+        self.commit_composition();
         self.anchor = Some(0);
         self.cursor = self.text.len();
         self.goal_x = None;
@@ -686,6 +821,7 @@ impl TextInput {
     }
 
     pub fn collapse(&mut self) -> bool {
+        self.commit_composition();
         let had_selection = self.selection().is_some();
         self.anchor = None;
         self.sealed = true;
@@ -697,6 +833,7 @@ impl TextInput {
     }
 
     pub fn select_word_at(&mut self, offset: usize) {
+        self.commit_composition();
         let Some(range) = word_range_at(&self.text, offset) else {
             return;
         };
@@ -707,6 +844,7 @@ impl TextInput {
     }
 
     pub fn select_line_at(&mut self, offset: usize) {
+        self.commit_composition();
         let range = line_range_at(&self.text, offset);
         self.anchor = Some(range.start);
         self.cursor = range.end;
@@ -715,6 +853,7 @@ impl TextInput {
     }
 
     fn place(&mut self, target: usize, extend: bool) {
+        self.commit_composition();
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cursor);
@@ -747,6 +886,7 @@ impl TextInput {
         if self.text == text {
             return;
         }
+        self.commit_composition();
         self.sealed = true;
         let end = self.text.len();
         self.splice(0..end, text, EditKind::Other);
@@ -797,7 +937,23 @@ impl TextInput {
         wrap: Option<f32>,
     ) -> InputReply {
         use Granularity::{Char, Line, Word};
+        if key.key.is_modifier() {
+            return InputReply::None;
+        }
         let m = key.mods;
+        if let Some(jamo) = jamo_from_key(&key) {
+            self.feed_hangul(jamo);
+            return InputReply::Edited;
+        }
+        if key.key == Key::Backspace
+            && !m.ctrl
+            && !m.sup
+            && !m.alt
+            && self.backspace_hangul()
+        {
+            return InputReply::Edited;
+        }
+        self.commit_composition();
         let associated = key.text.as_deref();
         let combo = m.ctrl || m.sup;
         let horizontal = if m.alt {
@@ -936,6 +1092,7 @@ impl TextInput {
         let point = (mouse.x as f32, mouse.y as f32);
         match (mouse.kind, mouse.button) {
             (MouseKind::Down, MouseButton::Left) => {
+                self.commit_composition();
                 let offset = geometry.offset_at(&self.text, &self.marks, point, fonts);
                 match ClickGesture::from_count(self.clicks.register(point, Instant::now())) {
                     ClickGesture::Place => {
@@ -1686,5 +1843,98 @@ mod tests {
         assert_eq!(marks[0].data.as_deref(), Some("one"));
         assert_eq!(marks[1].id, (1 << 48) + 1);
         assert_eq!(marks[1].data.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn composes_hangul_jamo_with_shifted_keys_and_controlled_echo() {
+        let f = font();
+        let mut ti = TextInput::new(String::new());
+        let press = |c: char| KeyEvent::plain(Key::Char(c));
+
+        for ch in "ㅎㅏㄴㄱㅡㄹ".chars() {
+            assert_eq!(ti.handle_key(press(ch), &f, 16.0, None), InputReply::Edited);
+            let echoed = ti.text().to_string();
+            ti.replace_all(&echoed);
+        }
+        assert_eq!(ti.text(), "한글");
+
+        assert_eq!(ti.handle_key(press(' '), &f, 16.0, None), InputReply::Edited);
+        assert_eq!(ti.handle_key(press('ㅇ'), &f, 16.0, None), InputReply::Edited);
+        assert_eq!(ti.handle_key(press('ㅣ'), &f, 16.0, None), InputReply::Edited);
+        assert_eq!(
+            ti.handle_key(KeyEvent::plain(Key::LeftShift), &f, 16.0, None),
+            InputReply::None
+        );
+        assert_eq!(
+            ti.handle_key(
+                KeyEvent {
+                    key: Key::Char('ㅅ'),
+                    mods: crate::input::Mods {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    text: Some("ㅆ".into()),
+                    ..KeyEvent::plain(Key::Char('ㅅ'))
+                },
+                &f,
+                16.0,
+                None
+            ),
+            InputReply::Edited
+        );
+        assert_eq!(ti.handle_key(press('ㅇ'), &f, 16.0, None), InputReply::Edited);
+        assert_eq!(ti.handle_key(press('ㅓ'), &f, 16.0, None), InputReply::Edited);
+        assert_eq!(ti.text(), "한글 있어");
+    }
+
+    #[test]
+    fn hangul_backspace_decomposes_selection_replacement_and_undo_round_trips() {
+        let f = font();
+        let mut ti = TextInput::new("abc".into());
+        ti.select_all();
+        for ch in "ㄷㅏㄹㄱ".chars() {
+            ti.handle_key(KeyEvent::plain(Key::Char(ch)), &f, 16.0, None);
+        }
+        assert_eq!(ti.text(), "닭");
+
+        let bs = || KeyEvent::plain(Key::Backspace);
+        ti.handle_key(bs(), &f, 16.0, None);
+        assert_eq!(ti.text(), "달");
+        ti.handle_key(bs(), &f, 16.0, None);
+        assert_eq!(ti.text(), "다");
+        ti.handle_key(bs(), &f, 16.0, None);
+        assert_eq!(ti.text(), "ㄷ");
+        ti.handle_key(bs(), &f, 16.0, None);
+        assert_eq!(ti.text(), "");
+        assert!(ti.undo());
+        assert_eq!(ti.text(), "abc");
+
+        let mut ti2 = TextInput::new("한".into());
+        for ch in "ㄱㅡ".chars() {
+            ti2.handle_key(KeyEvent::plain(Key::Char(ch)), &f, 16.0, None);
+        }
+        assert_eq!(ti2.text(), "한그");
+        ti2.handle_key(bs(), &f, 16.0, None);
+        assert_eq!(ti2.text(), "한ㄱ");
+        ti2.handle_key(bs(), &f, 16.0, None);
+        assert_eq!(ti2.text(), "한");
+        ti2.handle_key(bs(), &f, 16.0, None);
+        assert_eq!(ti2.text(), "");
+    }
+
+    #[test]
+    fn hangul_commits_on_cursor_movement_and_blur() {
+        let f = font();
+        let mut ti = TextInput::new(String::new());
+        for ch in "ㅎㅏ".chars() {
+            ti.handle_key(KeyEvent::plain(Key::Char(ch)), &f, 16.0, None);
+        }
+        ti.commit_composition();
+        ti.handle_key(KeyEvent::plain(Key::Char('ㄴ')), &f, 16.0, None);
+        assert_eq!(ti.text(), "하ㄴ");
+
+        ti.handle_key(KeyEvent::plain(Key::Left), &f, 16.0, None);
+        ti.handle_key(KeyEvent::plain(Key::Char('ㅏ')), &f, 16.0, None);
+        assert_eq!(ti.text(), "하ㅏㄴ");
     }
 }
