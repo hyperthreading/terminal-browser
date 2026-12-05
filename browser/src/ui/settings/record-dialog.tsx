@@ -7,11 +7,13 @@ import { copy } from "./copy";
 
 export function RecordDialog({
   keys,
+  mode,
   layout,
   theme,
   onCancel,
 }: {
   keys: string;
+  mode: "add" | "edit" | "replace";
   layout: ChromeLayout;
   theme: Theme;
   onCancel(): void;
@@ -44,7 +46,7 @@ export function RecordDialog({
         onWheel={cancelable((event: WheelEvent) => event.preventDefault())}
       >
         <Text style={{ fontSize: rem * 0.92, wrap: false, selectable: false }}>
-          {copy.recordPrompt}
+          {mode === "add" ? copy.addRecordPrompt : copy.recordPrompt}
         </Text>
         <Box
           style={{

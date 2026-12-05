@@ -9,6 +9,7 @@ export const copy = {
   } satisfies Record<SettingsSection, string>,
   noMatches: "No matching shortcuts",
   recordPrompt: "Press desired key combination and then press ENTER.",
+  addRecordPrompt: "Press key combination to add and then press ENTER.",
   unbound: "—",
   conflict: (labels: string[]) => `Also ${labels.join(", ")}`,
   reload: "Reload config",

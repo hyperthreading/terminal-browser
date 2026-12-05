@@ -13,6 +13,8 @@ import {
   isCommandId,
   isSettingKey,
   Keymap,
+  parseChord,
+  sameChord,
   SETTING_KEYS,
   SETTINGS,
 } from "shared";
@@ -40,7 +42,7 @@ export interface SettingsHost {
 interface Modal {
   section: SettingsSection;
   query: string;
-  recording: { id: CommandId; chord: Chord | null } | null;
+  recording: { id: CommandId; mode: "add" | "edit" | "replace"; index: number; chord: Chord | null } | null;
   drafts: Partial<Record<SettingKey, string>>;
 }
 
@@ -81,6 +83,18 @@ function agentBrief(files: ConfigFiles): string {
     "https://github.com/zenbu-labs/terminal-browser/README.md",
     "",
   ].join("\n");
+}
+
+function dedupeChords(specs: string[]): string[] {
+  const seen: Chord[] = [];
+  const out: string[] = [];
+  for (const spec of specs) {
+    const parsed = parseChord(spec);
+    if (parsed && seen.some((other) => sameChord(other, parsed))) continue;
+    if (parsed) seen.push(parsed);
+    out.push(spec);
+  }
+  return out;
 }
 
 function homeRelative(file: string): string {
@@ -179,9 +193,9 @@ export class SettingsManager {
       return;
     }
     if (pressed === "enter" && recording.chord) {
-      const keys = [formatChord(recording.chord)];
+      const next = this.commitRecordedChord(recording.id, recording.mode, recording.index, recording.chord);
       this.modal!.recording = null;
-      this.write(() => this.config.setShortcut(recording.id, keys));
+      this.write(() => this.config.setShortcut(recording.id, next));
       return;
     }
     recording.chord = chord;
@@ -204,10 +218,27 @@ export class SettingsManager {
       this.modal.query = text;
       this.host.requestRender();
     },
-    recordShortcut: (id) => {
+    recordShortcut: (id, index) => {
       if (!this.modal || !isCommandId(id)) return;
-      this.modal.recording = { id, chord: null };
+      this.modal.recording = {
+        id,
+        mode: index === undefined ? "replace" : "edit",
+        index: index ?? 0,
+        chord: null,
+      };
       this.host.requestRender();
+    },
+    addShortcut: (id) => {
+      if (!this.modal || !isCommandId(id)) return;
+      this.modal.recording = { id, mode: "add", index: 0, chord: null };
+      this.host.requestRender();
+    },
+    removeShortcut: (id, index) => {
+      if (!isCommandId(id)) return;
+      const current = this.map.labels(id);
+      if (index < 0 || index >= current.length) return;
+      const next = current.filter((_, i) => i !== index);
+      this.write(() => this.config.setShortcut(id, next.length > 0 ? next : null));
     },
     cancelRecording: () => {
       if (!this.modal) return;
@@ -264,6 +295,7 @@ export class SettingsManager {
         id: modal.recording.id,
         label: commandLabel(modal.recording.id),
         keys: modal.recording.chord ? formatChord(modal.recording.chord) : "",
+        mode: modal.recording.mode,
       },
       shortcuts,
       settings: SETTING_KEYS.map((key) => settingRow(key, this.values[key])),
@@ -273,6 +305,22 @@ export class SettingsManager {
       },
       release: this.host.release(),
     };
+  }
+
+  private commitRecordedChord(
+    id: CommandId,
+    mode: "add" | "edit" | "replace",
+    index: number,
+    chord: Chord,
+  ): string[] {
+    const formatted = formatChord(chord);
+    if (mode === "replace") return [formatted];
+    const existing = this.map.labels(id);
+    if (mode === "edit") {
+      const replaced = existing.map((item, i) => (i === index ? formatted : item));
+      return dedupeChords(replaced);
+    }
+    return dedupeChords([...existing, formatted]);
   }
 
   private set(key: string, value: string | undefined) {
