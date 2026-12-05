@@ -126,7 +126,7 @@ export type SettingRow = {
 export interface SettingsView {
   section: SettingsSection;
   query: string;
-  recording: { id: string; label: string; keys: string } | null;
+  recording: { id: string; label: string; keys: string; mode: "add" | "edit" | "replace" } | null;
   shortcuts: ShortcutRow[];
   settings: SettingRow[];
   files: { settings: string; shortcuts: string };
@@ -143,7 +143,9 @@ export interface SettingsActions {
   close(): void;
   section(section: SettingsSection): void;
   query(text: string): void;
-  recordShortcut(id: string): void;
+  recordShortcut(id: string, index?: number): void;
+  addShortcut(id: string): void;
+  removeShortcut(id: string, index: number): void;
   cancelRecording(): void;
   resetShortcut(id: string): void;
   unbindShortcut(id: string): void;

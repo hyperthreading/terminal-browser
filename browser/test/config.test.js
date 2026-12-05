@@ -237,6 +237,38 @@ test("recording shows the chord until enter commits it and escape drops it", () 
   assert.equal(manager.keymap.label("find"), "ctrl+k");
 });
 
+test("adding, editing by index, deduplicating, and removing individual shortcuts", () => {
+  const { manager } = tempManager();
+  manager.open();
+  const initial = manager.keymap.labels("tab.close");
+  assert.equal(initial.length, 1);
+
+  manager.actions.addShortcut("tab.close");
+  assert.equal(manager.view().recording.mode, "add");
+  manager.recordKey(press("w", { ctrl: true, shift: true }));
+  manager.recordKey(press("enter"));
+  assert.deepEqual(manager.keymap.labels("tab.close"), [initial[0], "ctrl+shift+w"]);
+
+  // Adding a duplicate chord does not create a second entry
+  manager.actions.addShortcut("tab.close");
+  manager.recordKey(press("w", { ctrl: true, shift: true }));
+  manager.recordKey(press("enter"));
+  assert.deepEqual(manager.keymap.labels("tab.close"), [initial[0], "ctrl+shift+w"]);
+
+  // Editing index 1 replaces only that shortcut and preserves index 0
+  manager.actions.recordShortcut("tab.close", 1);
+  assert.equal(manager.view().recording.mode, "edit");
+  manager.recordKey(press("w", { alt: true, ctrl: true }));
+  manager.recordKey(press("enter"));
+  assert.deepEqual(manager.keymap.labels("tab.close"), [initial[0], "ctrl+alt+w"]);
+
+  // Removing index 0 keeps the remaining shortcut, and removing the last unbinds it
+  manager.actions.removeShortcut("tab.close", 0);
+  assert.deepEqual(manager.keymap.labels("tab.close"), ["ctrl+alt+w"]);
+  manager.actions.removeShortcut("tab.close", 0);
+  assert.deepEqual(manager.keymap.labels("tab.close"), []);
+});
+
 test("shortcuts with chords that do not parse are reported instead of silently unbinding", () => {
   const store = tempStore();
   fs.mkdirSync(path.dirname(store.files.shortcuts), { recursive: true });

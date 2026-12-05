@@ -172,6 +172,7 @@ export function SettingsCard({
       {view.recording && (
         <RecordDialog
           keys={view.recording.keys}
+          mode={view.recording.mode}
           layout={layout}
           theme={theme}
           onCancel={actions.cancelRecording}

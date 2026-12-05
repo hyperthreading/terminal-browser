@@ -100,8 +100,10 @@ function ShortcutLine({
   theme: Theme;
 }) {
   const [hover, setHover] = useState(false);
-  const toggleRecord = () =>
-    recording ? actions.cancelRecording() : actions.recordShortcut(row.id);
+  const editKey = (index?: number) =>
+    recording ? actions.cancelRecording() : actions.recordShortcut(row.id, index);
+  const addKey = () =>
+    recording ? actions.cancelRecording() : actions.addShortcut(row.id);
   return (
     <Box
       style={{
@@ -136,27 +138,33 @@ function ShortcutLine({
         </Text>
       )}
       {row.keys.length === 0 ? (
-        <Chip text={copy.unbound} tone="muted" rem={rem} theme={theme} onClick={toggleRecord} />
+        <Chip text={copy.unbound} tone="muted" rem={rem} theme={theme} onClick={() => editKey()} />
       ) : (
-        row.keys.map((key) => (
+        row.keys.map((key, index) => (
           <Chip
             key={key}
             text={key}
             tone={row.modified ? "modified" : "default"}
             rem={rem}
             theme={theme}
-            onClick={toggleRecord}
+            onClick={() => editKey(index)}
+            onRemove={
+              row.keys.length > 1 ? () => actions.removeShortcut(row.id, index) : undefined
+            }
           />
         ))
       )}
-      <Box style={{ width: rem * (row.modified ? 2.65 : 1.25), flexShrink: 0, gap: rem * 0.15 }}>
-        {row.modified && (
-          <IconButton
-            icon="reload"
-            rem={rem}
-            theme={theme}
-            onClick={() => actions.resetShortcut(row.id)}
-          />
+      <Box
+        style={{
+          width: rem * 5.1,
+          flexShrink: 0,
+          justifyContent: "end",
+          alignItems: "center",
+          gap: rem * 0.15,
+        }}
+      >
+        {hover && !recording && (
+          <IconButton icon="plus" rem={rem} theme={theme} onClick={addKey} />
         )}
         {hover && !recording && row.keys.length > 0 && (
           <IconButton
@@ -164,6 +172,14 @@ function ShortcutLine({
             rem={rem}
             theme={theme}
             onClick={() => actions.unbindShortcut(row.id)}
+          />
+        )}
+        {row.modified && (
+          <IconButton
+            icon="reload"
+            rem={rem}
+            theme={theme}
+            onClick={() => actions.resetShortcut(row.id)}
           />
         )}
       </Box>
@@ -177,12 +193,14 @@ function Chip({
   rem,
   theme,
   onClick,
+  onRemove,
 }: {
   text: string;
   tone: "default" | "modified" | "muted";
   rem: number;
   theme: Theme;
   onClick(): void;
+  onRemove?(): void;
 }) {
   const modified = tone === "modified";
   const color = modified ? theme.yellow : tone === "muted" ? theme.disabled : theme.fg;
@@ -192,7 +210,8 @@ function Chip({
         height: rem * 1.35,
         flexShrink: 0,
         alignItems: "center",
-        padding: { left: rem * 0.45, right: rem * 0.45 },
+        gap: onRemove ? rem * 0.25 : 0,
+        padding: { left: rem * 0.45, right: onRemove ? rem * 0.25 : rem * 0.45 },
         cornerRadius: rem * 0.3,
         background: modified ? withAlpha(theme.yellow, 30) : theme.field,
         hoverBackground: modified ? withAlpha(theme.yellow, 60) : theme.hoverStrong,
@@ -201,6 +220,22 @@ function Chip({
       onClick={onClick}
     >
       <Text style={{ fontSize: rem * 0.78, color, wrap: false, selectable: false }}>{text}</Text>
+      {onRemove && (
+        <Box
+          style={{
+            width: rem * 0.95,
+            height: rem * 0.95,
+            flexShrink: 0,
+            alignItems: "center",
+            justifyContent: "center",
+            cornerRadius: rem * 0.2,
+            hoverBackground: theme.hoverStrong,
+          }}
+          onClick={onRemove}
+        >
+          <Icon icon="close" size={rem * 0.65} color={theme.muted} />
+        </Box>
+      )}
     </Box>
   );
 }
