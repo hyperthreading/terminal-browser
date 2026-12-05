@@ -165,6 +165,12 @@ impl Engine {
             }
         }
         if self.key_capture.iter().any(|name| capture_matches(name, &key)) {
+            if !key.key.is_modifier()
+                && let Some((view, focus)) = self.live_focus()
+                && let Some(input) = self.comp.views[view].tree.input_mut(focus)
+            {
+                input.commit_composition();
+            }
             out.push(EngineEvent::Key {
                 view: self.active_view,
                 event: key,

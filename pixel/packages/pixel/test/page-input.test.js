@@ -189,3 +189,200 @@ test("in-flight focus promise queues pointer events in order and skips destroyed
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, []);
 });
+
+test("composed Hangul text uses CDP insertText without sendInputEvent and preserves order with ASCII keys", async () => {
+  const events = [];
+  const resolvers = [];
+  const contents = {
+    sendInputEvent: (event) => events.push(["send", event.type, event.keyCode]),
+  };
+  const input = new PageInput({
+    contents: () => contents,
+    scale: () => 1,
+    focus: () => {},
+    cdp: (method, params) => {
+      events.push(["cdp-start", method, params.text]);
+      return new Promise((resolve) => {
+        resolvers.push(() => {
+          events.push(["cdp-done", method, params.text]);
+          resolve();
+        });
+      });
+    },
+  });
+
+  // Stray jamo release emitted by Kitty flag 2 during IME composition is ignored
+  input.key({ key: "ㅎ", kind: "release", mods });
+  input.key({ key: "한", kind: "press", text: "한", mods });
+  input.key({ key: " ", kind: "press", text: " ", mods });
+  input.key({ key: "글", kind: "press", text: "글", mods });
+
+  assert.deepEqual(events, [["cdp-start", "Input.insertText", "한"]]);
+
+  resolvers.shift()();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, [
+    ["cdp-start", "Input.insertText", "한"],
+    ["cdp-done", "Input.insertText", "한"],
+    ["send", "rawKeyDown", " "],
+    ["send", "char", " "],
+    ["cdp-start", "Input.insertText", "글"],
+  ]);
+
+  resolvers.shift()();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events.at(-1), ["cdp-done", "Input.insertText", "글"]);
+});
+
+test("shifted uppercase ASCII press is cleaned up by lowercase Kitty release", () => {
+  const { calls, target } = fakeTarget();
+  const input = new PageInput(target);
+
+  input.key({ key: "A", kind: "press", text: "A", mods });
+  input.key({ key: "a", kind: "release", mods });
+
+  assert.deepEqual(
+    calls.map(([, ev]) => [ev.type, ev.keyCode]),
+    [
+      ["rawKeyDown", "A"],
+      ["char", "A"],
+      ["keyUp", "A"],
+    ],
+  );
+});
+
+test("Hangul jamo keys compose via CDP imeSetComposition and insertText without splitting", async () => {
+  const { calls, target } = fakeTarget();
+  const input = new PageInput(target);
+  const typeJamo = (jamo) => {
+    for (const ch of jamo) {
+      input.key({ key: ch, kind: "press", text: ch, mods });
+      input.key({ key: ch, kind: "release", mods });
+    }
+  };
+
+  typeJamo("ㅎㅏㄴㄱㅡㄹ");
+  input.key({ key: " ", kind: "press", text: " ", mods });
+  input.key({ key: " ", kind: "release", mods });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const cdpCalls = calls.filter(([kind]) => kind === "cdp").map(([, m, p]) => [m, p.text]);
+  assert.deepEqual(cdpCalls, [
+    ["Input.imeSetComposition", "ㅎ"],
+    ["Input.imeSetComposition", "하"],
+    ["Input.imeSetComposition", "한"],
+    ["Input.insertText", "한"],
+    ["Input.imeSetComposition", "ㄱ"],
+    ["Input.imeSetComposition", "그"],
+    ["Input.imeSetComposition", "글"],
+    ["Input.insertText", "글"],
+  ]);
+  const spaceCalls = calls.filter(([kind]) => kind === "sendInputEvent").map(([, ev]) => [ev.type, ev.keyCode]);
+  assert.deepEqual(spaceCalls, [
+    ["rawKeyDown", " "],
+    ["char", " "],
+    ["keyUp", " "],
+  ]);
+});
+
+test("Hangul composer handles shifted jamo, standalone Shift, carry-over, and Backspace decomposition", async () => {
+  const { calls, target } = fakeTarget();
+  const input = new PageInput(target);
+
+  // "있어" with standalone leftshift press/release mid-syllable
+  input.key({ key: "ㅇ", kind: "press", text: "ㅇ", mods });
+  input.key({ key: "ㅣ", kind: "press", text: "ㅣ", mods });
+  input.key({ key: "leftshift", kind: "press", mods: { ...mods, shift: true } });
+  input.key({ key: "ㅅ", kind: "press", text: "ㅆ", mods: { ...mods, shift: true } });
+  input.key({ key: "ㅅ", kind: "release", mods: { ...mods, shift: true } });
+  input.key({ key: "leftshift", kind: "release", mods });
+  input.key({ key: "ㅇ", kind: "press", text: "ㅇ", mods });
+  input.key({ key: "ㅓ", kind: "press", text: "ㅓ", mods });
+  input.commitComposition();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(
+    calls.filter(([kind]) => kind === "cdp").map(([, m, p]) => [m, p.text]),
+    [
+      ["Input.imeSetComposition", "ㅇ"],
+      ["Input.imeSetComposition", "이"],
+      ["Input.imeSetComposition", "있"],
+      ["Input.insertText", "있"],
+      ["Input.imeSetComposition", "ㅇ"],
+      ["Input.imeSetComposition", "어"],
+      ["Input.insertText", "어"],
+    ],
+  );
+
+  // Backspace decomposes "닭" -> "달" -> "다" -> "ㄷ" -> "" without sending Backspace key
+  calls.length = 0;
+  for (const ch of "ㄷㅏㄹㄱ") {
+    input.key({ key: ch, kind: "press", text: ch, mods });
+  }
+  for (let i = 0; i < 4; i++) {
+    input.key({ key: "backspace", kind: "press", mods });
+    input.key({ key: "backspace", kind: "release", mods });
+  }
+  input.key({ key: "backspace", kind: "press", mods });
+  input.key({ key: "backspace", kind: "release", mods });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(
+    calls.filter(([kind]) => kind === "cdp").map(([, m, p]) => [m, p.text]),
+    [
+      ["Input.imeSetComposition", "ㄷ"],
+      ["Input.imeSetComposition", "다"],
+      ["Input.imeSetComposition", "달"],
+      ["Input.imeSetComposition", "닭"],
+      ["Input.imeSetComposition", "달"],
+      ["Input.imeSetComposition", "다"],
+      ["Input.imeSetComposition", "ㄷ"],
+      ["Input.imeSetComposition", ""],
+    ],
+  );
+  assert.deepEqual(
+    calls.filter(([kind]) => kind === "sendInputEvent").map(([, ev]) => [ev.type, ev.keyCode]),
+    [
+      ["rawKeyDown", "backspace"],
+      ["keyUp", "backspace"],
+    ],
+  );
+});
+
+test("Hangul composition commits before pointer down, Enter, and releaseModifiers", async () => {
+  const { calls, target } = fakeTarget();
+  const input = new PageInput(target);
+
+  for (const ch of "ㅎㅏㄴ") {
+    input.key({ key: ch, kind: "press", text: ch, mods });
+  }
+  input.pointer({ kind: "move", button: "none", mods, x: 10, y: 10 });
+  assert.equal(calls.filter(([k, m]) => k === "cdp" && m === "Input.insertText").length, 0);
+
+  input.pointer({ kind: "down", button: "left", mods, x: 10, y: 10 });
+  await new Promise((resolve) => setImmediate(resolve));
+  const insertIdx = calls.findIndex(([k, m, p]) => k === "cdp" && m === "Input.insertText" && p.text === "한");
+  const downIdx = calls.findIndex(([k, ev]) => k === "sendInputEvent" && ev.type === "mouseDown");
+  assert.ok(insertIdx >= 0 && downIdx > insertIdx, "commit must precede mouseDown");
+
+  calls.length = 0;
+  for (const ch of "ㄱㅡㄹ") {
+    input.key({ key: ch, kind: "press", text: ch, mods });
+  }
+  input.key({ key: "enter", kind: "press", mods });
+  await new Promise((resolve) => setImmediate(resolve));
+  const cdpSequence = calls.filter(([k]) => k === "cdp").map(([, m, p]) => [m, p.type ?? p.text]);
+  assert.deepEqual(cdpSequence.slice(-3), [
+    ["Input.insertText", "글"],
+    ["Input.dispatchKeyEvent", "rawKeyDown"],
+    ["Input.dispatchKeyEvent", "char"],
+  ]);
+
+  calls.length = 0;
+  for (const ch of "ㅇㅏ") {
+    input.key({ key: ch, kind: "press", text: ch, mods });
+  }
+  input.releaseModifiers();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls.at(-1), ["cdp", "Input.insertText", { text: "아" }]);
+});

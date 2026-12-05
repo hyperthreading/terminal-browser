@@ -463,8 +463,9 @@ impl Terminal {
             return Ok(());
         }
         self.io.out().write_all(b"\x1b[<u")?;
+        // Kitty 31u (1|2|4|8|16) reports base layout keys for shortcuts and raw jamo for inline Hangul composition.
         self.io.out()
-            .write_all(if enabled { b"\x1b[>27u" } else { b"\x1b[>1u" })?;
+            .write_all(if enabled { b"\x1b[>31u" } else { b"\x1b[>1u" })?;
         self.io.out().flush()
     }
 
@@ -1643,8 +1644,16 @@ fn parse_kitty_key(params: &[u8]) -> KeyEvent {
     };
     let mods = decode_mods(param(params, 1).unwrap_or(1));
     let kind = key_kind(params);
+    let resolved = if (mods.ctrl || mods.sup || mods.alt)
+        && code > 0x7f
+        && !(57344..=63743).contains(&code)
+    {
+        subparam(params, 0, 2).unwrap_or(code)
+    } else {
+        code
+    };
     KeyEvent {
-        key: key_from_codepoint(code),
+        key: key_from_codepoint(resolved),
         mods,
         kind,
         text: associated_text(params),
@@ -2349,6 +2358,58 @@ mod tests {
         assert_eq!(parse_event(b"\x1b[24~"), Some((key(Key::Function(12)), 5)));
         assert_eq!(parse_event(b"\x1bOP"), Some((key(Key::Function(1)), 3)));
         assert_eq!(parse_event(b"\x1b[57444;9u"), Some((key_mods(Key::LeftSuper, SUPER), 10)));
+    }
+
+    #[test]
+    fn modified_non_ascii_kitty_keys_fall_back_to_base_layout_key() {
+        let cmd_l = b"\x1b[12643::108;9u";
+        assert_eq!(
+            parse_event(cmd_l),
+            Some((key_mods(Key::Char('l'), SUPER), cmd_l.len()))
+        );
+        let (release, _) = parse_event(b"\x1b[12622::103;1:3u").unwrap();
+        assert!(matches!(
+            release,
+            RawEvent::Key(KeyEvent {
+                key: Key::Char('ㅎ'),
+                kind: KeyKind::Release,
+                ..
+            })
+        ));
+        let ctrl_left = b"\x1b[57417::97;5u";
+        assert_eq!(
+            parse_event(ctrl_left),
+            Some((key_mods(Key::Left, CTRL), ctrl_left.len()))
+        );
+        let cmd_shift_z = b"\x1b[12619::122;10u";
+        assert_eq!(
+            parse_event(cmd_shift_z),
+            Some((
+                key_mods(
+                    Key::Char('z'),
+                    Mods {
+                        shift: true,
+                        sup: true,
+                        ..Mods::default()
+                    }
+                ),
+                cmd_shift_z.len()
+            ))
+        );
+        let (shifted_jamo, _) = parse_event(b"\x1b[12593:12594:114;2;12594u").unwrap();
+        assert!(matches!(
+            shifted_jamo,
+            RawEvent::Key(KeyEvent {
+                key: Key::Char('ㄱ'),
+                mods: Mods { shift: true, alt: false, ctrl: false, sup: false },
+                kind: KeyKind::Press,
+                text: Some(text),
+            }) if text == "ㄲ"
+        ));
+        assert_eq!(
+            parse_event("한".as_bytes()),
+            Some((key(Key::Char('한')), 3))
+        );
     }
 
     #[test]

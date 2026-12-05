@@ -464,12 +464,18 @@ export class PageHost {
 
   blurContent() {
     if (!this.contentFocused) return;
+    const committed = this.input.commitComposition();
     this.input.releaseKeys();
     this.input.releaseModifiers();
-    this.window.blurWebView();
     this.contentFocused = false;
     this.focusPending = null;
-    void this.setFocusEmulation(false).catch(() => {});
+    const finishBlur = () => {
+      if (this.stopped || this.contentFocused) return;
+      this.window.blurWebView();
+      void this.setFocusEmulation(false).catch(() => {});
+    };
+    if (committed) void committed.then(finishBlur);
+    else finishBlur();
   }
 
   private async setFocusEmulation(enabled: boolean) {

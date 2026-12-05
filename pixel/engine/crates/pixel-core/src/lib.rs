@@ -5,6 +5,7 @@ pub mod clipboard_image;
 mod desc;
 mod engine;
 pub mod fonts;
+mod hangul;
 pub mod image_cache;
 mod input;
 pub mod logging;
