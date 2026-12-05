@@ -3,7 +3,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { app, net } from "electron";
+import { app, ipcMain, net } from "electron";
 import type { Session, WebContents } from "electron";
 
 export interface DownloadProgress {
@@ -42,6 +42,16 @@ export function routeThroughProxy(target: Session, proxy: ProxySetting): Promise
   return target.setProxy({ proxyRules: rules, proxyBypassRules: ["<-loopback>", ...bypass].join(",") });
 }
 const clipboardReaders = new WeakSet<WebContents>();
+const nativeInputFocused = new WeakMap<WebContents, boolean>();
+let imeIpcRegistered = false;
+
+export function isNativeInputFocused(contents: WebContents): boolean {
+  return nativeInputFocused.get(contents) === true;
+}
+
+export function setNativeInputFocused(contents: WebContents, focused: boolean): void {
+  nativeInputFocused.set(contents, focused);
+}
 
 export interface PermissionCheck {
   permission: string;
@@ -78,19 +88,177 @@ function originOf(url: string | undefined): string {
   }
 }
 
-const SELECT_PICKER_PRELOAD = `const { webFrame } = require("electron");
+const FRAME_PRELOAD = `const { ipcRenderer, webFrame } = require("electron");
 webFrame.insertCSS("select, ::picker(select) { appearance: base-select !important }", {
   cssOrigin: "user",
 });
+// Chromium CDP Input.imeSetComposition falls back to hardcoded #FFDD55 yellow on macOS,
+// which is unreadable under white text in dark editors.
+webFrame.insertCSS(
+  "::highlight(pixel-ime-dark) { background-color: #363b54; color: #ffffff; text-decoration: underline; } " +
+  "::highlight(pixel-ime-light) { background-color: #dbeafe; color: #111827; }",
+  { cssOrigin: "author" },
+);
+
+let activeData = "";
+let inputCssKey = null;
+let inputCssMode = null;
+let lastNative = null;
+
+function isNativeTextControl(node) {
+  return node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement;
+}
+
+function eventTarget(e) {
+  const path = typeof e.composedPath === "function" ? e.composedPath() : null;
+  return path && path.length > 0 ? path[0] : e.target;
+}
+
+function reportNative(native) {
+  if (native === lastNative) return;
+  lastNative = native;
+  ipcRenderer.send("pixel:ime-native-input", native);
+}
+
+function parseRgb(str) {
+  const m = str && str.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+  if (!m) return null;
+  return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+}
+
+function luminance(c) {
+  return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+}
+
+function isDarkSurface(el) {
+  for (let cur = el; cur && cur.nodeType === 1; ) {
+    const bg = parseRgb(getComputedStyle(cur).backgroundColor);
+    if (bg && bg.a >= 0.5) return luminance(bg) < 128;
+    const parent = cur.parentElement;
+    if (parent) {
+      cur = parent;
+    } else {
+      const root = typeof cur.getRootNode === "function" ? cur.getRootNode() : null;
+      cur = root && root.host ? root.host : null;
+    }
+  }
+  const fg = el && el.nodeType === 1 ? parseRgb(getComputedStyle(el).color) : null;
+  if (fg) return luminance(fg) > 128;
+  return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+}
+
+function clearNativeSelectionStyle() {
+  if (inputCssKey !== null) {
+    webFrame.removeInsertedCSS(inputCssKey);
+    inputCssKey = null;
+    inputCssMode = null;
+  }
+}
+
+function setNativeSelectionStyle(dark) {
+  const mode = dark ? "dark" : "light";
+  if (inputCssMode === mode && inputCssKey !== null) return;
+  clearNativeSelectionStyle();
+  inputCssMode = mode;
+  const css = dark
+    ? "input:focus::selection, textarea:focus::selection { background-color: #363b54 !important; color: #ffffff !important; }"
+    : "input:focus::selection, textarea:focus::selection { background-color: #dbeafe !important; color: #111827 !important; }";
+  inputCssKey = webFrame.insertCSS(css, { cssOrigin: "author" });
+}
+
+function clearHighlight() {
+  activeData = "";
+  if (typeof CSS !== "undefined" && CSS.highlights) {
+    CSS.highlights.delete("pixel-ime-dark");
+    CSS.highlights.delete("pixel-ime-light");
+  }
+  clearNativeSelectionStyle();
+}
+
+function composingRange(target, data) {
+  const root = target && typeof target.getRootNode === "function" ? target.getRootNode() : document;
+  const sel =
+    root && typeof root.getSelection === "function" ? root.getSelection() : window.getSelection();
+  if (!sel || !sel.focusNode) return null;
+  let node = sel.focusNode;
+  let end = sel.focusOffset;
+  if (node.nodeType !== 3) {
+    let child = node.childNodes[end - 1];
+    while (child && child.nodeType !== 3 && child.lastChild) child = child.lastChild;
+    if (!child || child.nodeType !== 3) return null;
+    node = child;
+    end = child.textContent ? child.textContent.length : 0;
+  }
+  const start = end - data.length;
+  if (start < 0 || !node.textContent || node.textContent.slice(start, end) !== data) return null;
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+  return { range, element: node.parentElement || document.body };
+}
+
+function applyHighlight(target, data) {
+  if (!data) {
+    clearHighlight();
+    return;
+  }
+  if (isNativeTextControl(target)) {
+    reportNative(true);
+    setNativeSelectionStyle(isDarkSurface(target));
+    return;
+  }
+  clearNativeSelectionStyle();
+  if (typeof CSS === "undefined" || !CSS.highlights || typeof Highlight !== "function") return;
+  CSS.highlights.delete("pixel-ime-dark");
+  CSS.highlights.delete("pixel-ime-light");
+  const hit = composingRange(target, data);
+  if (!hit) return;
+  const name = isDarkSurface(hit.element) ? "pixel-ime-dark" : "pixel-ime-light";
+  CSS.highlights.set(name, new Highlight(hit.range));
+}
+
+function onComposition(e) {
+  const target = eventTarget(e);
+  const data = e.data || "";
+  activeData = data;
+  if (!data) {
+    clearHighlight();
+    return;
+  }
+  queueMicrotask(() => {
+    if (activeData === data) applyHighlight(target, data);
+  });
+}
+
+document.addEventListener("focusin", (e) => {
+  reportNative(isNativeTextControl(eventTarget(e)));
+}, true);
+document.addEventListener("focusout", (e) => {
+  if (e.relatedTarget === null && isNativeTextControl(eventTarget(e))) {
+    reportNative(false);
+  }
+}, true);
+document.addEventListener("DOMContentLoaded", () => {
+  if (document.hasFocus() && isNativeTextControl(document.activeElement)) {
+    reportNative(true);
+  }
+}, { once: true });
+document.addEventListener("compositionstart", onComposition, true);
+document.addEventListener("compositionupdate", onComposition, true);
+document.addEventListener("input", (e) => {
+  if (e.isComposing && activeData) applyHighlight(eventTarget(e), activeData);
+}, true);
+document.addEventListener("compositionend", clearHighlight, true);
+window.addEventListener("blur", clearHighlight, true);
 `;
 
-let selectPreloadFile: string | null = null;
-function selectPreloadPath(): string {
-  if (!selectPreloadFile) {
-    selectPreloadFile = path.join(app.getPath("userData"), "pixel-select-preload.js");
-    fs.writeFileSync(selectPreloadFile, SELECT_PICKER_PRELOAD);
+let framePreloadFile: string | null = null;
+function framePreloadPath(): string {
+  if (!framePreloadFile) {
+    framePreloadFile = path.join(app.getPath("userData"), "pixel-select-preload.js");
+    fs.writeFileSync(framePreloadFile, FRAME_PRELOAD);
   }
-  return selectPreloadFile;
+  return framePreloadFile;
 }
 
 export function allowClipboardRead(contents: WebContents): void {
@@ -118,7 +286,14 @@ export function configureBrowserSession(target: Session): void {
   if (configured.has(target)) return;
   configured.add(target);
 
-  target.registerPreloadScript({ type: "frame", filePath: selectPreloadPath() });
+  if (!imeIpcRegistered) {
+    imeIpcRegistered = true;
+    ipcMain.on("pixel:ime-native-input", (event, focused: unknown) => {
+      nativeInputFocused.set(event.sender, focused === true);
+    });
+  }
+
+  target.registerPreloadScript({ type: "frame", filePath: framePreloadPath() });
 
   target.setPermissionRequestHandler((contents, permission, callback, details) => {
     if (granted(contents, permission)) return callback(true);
