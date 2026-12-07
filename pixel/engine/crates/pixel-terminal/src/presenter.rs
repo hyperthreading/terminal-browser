@@ -25,6 +25,7 @@ pub(crate) trait Presenter: Send {
     fn focused(&mut self, _term: &mut Terminal) -> io::Result<()> {
         Ok(())
     }
+    fn blurred(&mut self) {}
     fn colors(&mut self, _colors: pixel_core::backend::HostColors) {}
 
     fn pending_present(&self) -> bool {
@@ -157,6 +158,10 @@ impl Presenter for KittyPresenter {
 
     fn focused(&mut self, term: &mut Terminal) -> io::Result<()> {
         self.kitty.retry_frame_transport(term, true)
+    }
+
+    fn blurred(&mut self) {
+        self.kitty.native().distrust();
     }
 
     fn pending_present(&self) -> bool {

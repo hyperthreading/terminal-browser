@@ -37,7 +37,7 @@ pub enum NativeEvent {
         point: Point,
     },
     Window {
-        rect: Option<Rect>,
+        window: Option<(u32, Rect)>,
     },
 }
 
@@ -166,7 +166,7 @@ fn read_lines(stdout: std::process::ChildStdout) {
             }),
             Some("m") => parse_point(&fields, 1).map(|point| Msg::Event(NativeEvent::Cursor { point })),
             Some("w") => Some(Msg::Event(NativeEvent::Window {
-                rect: parse_rect(&fields),
+                window: parse_window(&fields),
             })),
             _ => None,
         };
@@ -204,10 +204,11 @@ fn parse_point(fields: &[&str], index: usize) -> Option<Point> {
     Some((field(fields, index)?, field(fields, index + 1)?))
 }
 
-fn parse_rect(fields: &[&str]) -> Option<Rect> {
-    let (x, y) = parse_point(fields, 1)?;
-    let (w, h) = parse_point(fields, 3)?;
-    Some((x, y, w, h))
+fn parse_window(fields: &[&str]) -> Option<(u32, Rect)> {
+    let id = field(fields, 1)?;
+    let (x, y) = parse_point(fields, 2)?;
+    let (w, h) = parse_point(fields, 4)?;
+    Some((id, (x, y, w, h)))
 }
 
 fn parse_scroll(fields: &[&str]) -> Option<Msg> {
@@ -355,18 +356,18 @@ mod tests {
     }
 
     #[test]
-    fn a_window_line_parses_its_rect_or_its_absence() {
-        let fields: Vec<&str> = "w 10 20 300 400".split_whitespace().collect();
-        assert_eq!(parse_rect(&fields), Some((10.0, 20.0, 300.0, 400.0)));
+    fn a_window_line_parses_its_id_rect_or_its_absence() {
+        let fields: Vec<&str> = "w 42 10 20 300 400".split_whitespace().collect();
+        assert_eq!(parse_window(&fields), Some((42, (10.0, 20.0, 300.0, 400.0))));
 
         let fields: Vec<&str> = "w none".split_whitespace().collect();
-        assert_eq!(parse_rect(&fields), None);
+        assert_eq!(parse_window(&fields), None);
     }
 
     #[test]
     fn cursor_and_window_updates_do_not_wake_a_sleeping_engine() {
         assert!(!Msg::Event(NativeEvent::Cursor { point: (1.0, 2.0) }).wakes());
-        assert!(!Msg::Event(NativeEvent::Window { rect: None }).wakes());
+        assert!(!Msg::Event(NativeEvent::Window { window: None }).wakes());
         assert!(Msg::Scale(2.0).wakes());
         assert!(Msg::Event(scroll("s 1 0 0 1")).wakes());
     }
