@@ -8,7 +8,7 @@ use pixel_core::{Mods, Mouse, MouseKind};
 use super::NativeScroll;
 use super::Waker;
 use super::hover::{HoverOracle, Verdict};
-use super::pairing::{Mark, NativePairing};
+use super::pairing::NativePairing;
 
 const PINCH_HOVER_WINDOW: Duration = Duration::from_millis(2000);
 
@@ -53,6 +53,10 @@ impl NativeInput {
         self.hover_oracle.invalidate();
     }
 
+    pub fn distrust(&mut self) {
+        self.pairing.distrust();
+    }
+
     fn ingest_native(&mut self, (pane, pad): Pane, pixel_mouse: bool) {
         let Some(native) = &mut self.native else {
             return;
@@ -92,7 +96,7 @@ impl NativeInput {
         let (zoom, scrolls) = self.pairing.take();
         let (pane, pad) = extent;
         let pinch_here = match self.hover_oracle.verdict(Instant::now(), pane, pad) {
-            Verdict::Deliver => true,
+            Verdict::Deliver => self.pairing.is_trusted(),
             Verdict::Discard => false,
             Verdict::Unknown => last_pointer_activity
                 .is_some_and(|at| at.elapsed() < PINCH_HOVER_WINDOW),
@@ -101,9 +105,7 @@ impl NativeInput {
         if magnification != 0.0 && pinch_here {
             queued.push_back(Event::Pinch { at: pointer, magnification });
         }
-        let mut marks: Vec<(usize, Option<Mark>)> = self.pairing.take_marks().into_iter().map(|(at, mark)| (at, Some(mark))).collect();
-        marks.extend(self.pairing.take_swipes().into_iter().map(|at| (at, None)));
-        marks.sort_by_key(|&(at, _)| at);
+        let swipes = self.pairing.take_swipes();
         if !scrolls.is_empty() && !self.native_delivering {
             self.native_delivering = true;
             logging::info("engine", "native scroll delivering");
@@ -118,23 +120,17 @@ impl NativeInput {
             }
         };
         let mut from = 0;
-        for (at, mark) in marks {
+        for at in swipes {
             let at = at.min(scrolls.len());
             wheel(&scrolls[from..at], queued);
             from = at;
-            queued.push_back(match mark {
-                Some(Mark::Unconfirmed) => Event::WheelUnconfirmed,
-                Some(Mark::Confirmed) => Event::WheelConfirmed,
-                Some(Mark::Rejected) => Event::WheelRejected,
-                None => Event::WheelBegan,
-            });
+            queued.push_back(Event::WheelBegan);
         }
         wheel(&scrolls[from..], queued);
     }
 
     pub fn wake_due(&self) -> Option<Instant> {
-        let rearm = self.native.as_ref().and_then(NativeScroll::rearm_due);
-        [self.pairing.settle_due(), rearm].into_iter().flatten().min()
+        self.native.as_ref().and_then(NativeScroll::rearm_due)
     }
 
     pub fn swallows(&mut self, mouse: &Mouse, extent: Pane, pixel_mouse: bool) -> bool {
@@ -156,8 +152,11 @@ impl NativeInput {
             }
         } else if scrolling {
             self.pairing.on_modified_wheel_report();
-        } else if let Some(located) = located {
-            self.hover_oracle.note_local(located, now);
+        } else {
+            self.pairing.discard_held();
+            if let Some(located) = located {
+                self.hover_oracle.note_local(located, now);
+            }
         }
         false
     }
@@ -177,6 +176,7 @@ mod tests {
             input.hover_oracle.note_cursor((500.0, 500.0), now);
             input.hover_oracle.note_local((400.0, 300.0), now);
         }
+        input.pairing.on_pointer_report();
         input
     }
 
@@ -219,10 +219,14 @@ mod tests {
     }
 
     #[test]
-    fn scrolls_reach_the_engine_between_their_marks_and_swipe_starts_in_order() {
+    fn unconfirmed_scrolls_wait_for_a_wheel_tick_before_reaching_the_engine() {
         let mut input = located();
-        feed(&mut input, vec![scroll(10.0, PHASE_BEGAN), scroll(10.0, 0), scroll(5.0, PHASE_BEGAN)]);
+        feed(&mut input, vec![scroll(10.0, PHASE_BEGAN), scroll(10.0, 0)]);
         let mut queued = VecDeque::new();
+        input.drain_native(PANE, true, None, None, &mut queued);
+        assert!(queued.is_empty());
+
+        assert!(input.pairing.on_wheel_tick(Some((400.0, 300.0)), Instant::now(), &mut input.hover_oracle));
         input.drain_native(PANE, true, None, None, &mut queued);
         let kinds: Vec<String> = queued
             .iter()
@@ -231,7 +235,17 @@ mod tests {
                 other => format!("{other:?}"),
             })
             .collect();
-        assert_eq!(kinds, ["WheelUnconfirmed", "WheelBegan", "wheel 2", "WheelRejected", "WheelUnconfirmed", "WheelBegan", "wheel 1"]);
+        assert_eq!(kinds, ["WheelBegan", "wheel 2"]);
+    }
+
+    #[test]
+    fn a_blurred_pane_blocks_pinch_and_scroll_until_reconfirmed() {
+        let mut input = located();
+        input.distrust();
+        feed(&mut input, vec![scroll(20.0, PHASE_BEGAN), pinch((500.0, 500.0))]);
+        let mut queued = VecDeque::new();
+        input.drain_native(PANE, true, None, None, &mut queued);
+        assert!(queued.is_empty());
     }
 
     // a pinch never produces a wheel report, so it stays gated by geometry alone

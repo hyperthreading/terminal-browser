@@ -5,11 +5,14 @@ use super::hover::{HoverOracle, Verdict};
 use crate::native::{NativeEvent, PHASE_BEGAN};
 
 const PAIR_WINDOW: Duration = Duration::from_millis(250);
-const HOLD_LIMIT: f32 = 600.0;
+const HOLD_LIMIT: f32 = 2000.0;
 const STREAM_WINDOW: Duration = Duration::from_millis(200);
 const REPORT_GRACE: Duration = Duration::from_millis(150);
-const UNREPORTED_LINES: f32 = 3.0;
 const UNREPORTED_MOVES: u32 = 3;
+const TICK_CREDIT_WINDOW: Duration = Duration::from_millis(50);
+const FALLBACK_TICK_WINDOW: Duration = Duration::from_millis(25);
+const PHASE_CANCELLED: u32 = 16;
+const PHASE_MAY_BEGIN: u32 = 32;
 // Matches Chromium's Cocoa wheel scaling (40 CSS px per accelerated macOS wheel tick).
 const COCOA_WHEEL_TICK_PX: f32 = 40.0;
 
@@ -17,27 +20,20 @@ pub(crate) struct NativePairing {
     held: VecDeque<(f32, f32)>,
     held_travel: f32,
     undecided_since: Option<Instant>,
-    unconfirmed: bool,
     trusted: bool,
     unreported_moves: u32,
     unreported_since: Option<Instant>,
     last_move: Option<(f32, f32)>,
-    net: (f32, f32),
-    overdue_since: Option<Instant>,
     last_precise: Option<Instant>,
+    last_was_precise: bool,
     paired: bool,
-    rejected: bool,
+    non_precise_credits: u32,
+    non_precise_credit_at: Option<Instant>,
+    fallback_tick_at: Option<Instant>,
     ready: Vec<(f32, f32)>,
-    marks: Vec<(usize, Mark)>,
     swipes: Vec<usize>,
+    pending_swipe: bool,
     zoom: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Mark {
-    Unconfirmed,
-    Confirmed,
-    Rejected,
 }
 
 impl NativePairing {
@@ -46,19 +42,19 @@ impl NativePairing {
             held: VecDeque::new(),
             held_travel: 0.0,
             undecided_since: None,
-            unconfirmed: false,
             trusted: false,
             unreported_moves: 0,
             unreported_since: None,
             last_move: None,
-            net: (0.0, 0.0),
-            overdue_since: None,
             last_precise: None,
+            last_was_precise: false,
             paired: false,
-            rejected: false,
+            non_precise_credits: 0,
+            non_precise_credit_at: None,
+            fallback_tick_at: None,
             ready: Vec::new(),
-            marks: Vec::new(),
             swipes: Vec::new(),
+            pending_swipe: false,
             zoom: 1.0,
         }
     }
@@ -73,13 +69,6 @@ impl NativePairing {
         pad: (f32, f32),
     ) {
         self.distrust_if_unreported(now);
-        self.reject_if_overdue(now, pad);
-        if self
-            .last_precise
-            .is_some_and(|at| now.saturating_duration_since(at) > STREAM_WINDOW)
-        {
-            self.settle_by_trust();
-        }
         for event in events {
             match event {
                 NativeEvent::Cursor { point } => {
@@ -91,8 +80,8 @@ impl NativePairing {
                     }
                     self.last_move = Some(point);
                 }
-                NativeEvent::Window { rect } => {
-                    hover.note_window(rect.map(|rect| scale_rect(rect, scale)));
+                NativeEvent::Window { window } => {
+                    hover.note_window(window.map(|(id, rect)| (id, scale_rect(rect, scale))));
                 }
                 NativeEvent::Zoom {
                     magnification,
@@ -118,51 +107,47 @@ impl NativePairing {
                         .last_precise
                         .is_some_and(|at| now.saturating_duration_since(at) > STREAM_WINDOW);
                     self.last_precise = Some(now);
-                    if phase & PHASE_BEGAN != 0 || (!precise && stale) {
-                        self.settle_by_trust();
+                    self.last_was_precise = precise;
+                    if phase & (PHASE_BEGAN | PHASE_CANCELLED | PHASE_MAY_BEGIN) != 0
+                        || (phase == 0 && stale)
+                    {
                         self.forget_held();
                         self.undecided_since = None;
-                        self.forget_net();
                         self.paired = false;
-                        self.rejected = false;
-                        self.swipes.push(self.ready.len());
+                        if phase & PHASE_BEGAN != 0 || (phase == 0 && stale) {
+                            self.pending_swipe = true;
+                        }
                     }
                     let unit = if precise { scale } else { scale * COCOA_WHEEL_TICK_PX };
                     let px = (delta_x * unit, delta_y * unit);
                     let verdict = hover.verdict(now, pane, pad);
-                    if !precise && matches!(verdict, Verdict::Discard) {
-                        self.paired = false;
-                        self.forget_held();
-                        continue;
+                    if matches!(verdict, Verdict::Discard) {
+                        if !precise {
+                            self.paired = false;
+                            self.forget_held();
+                            self.clear_non_precise_credits();
+                            continue;
+                        }
+                        if !self.paired {
+                            self.forget_held();
+                            continue;
+                        }
                     }
-                    if self.paired {
+                    if self.paired && precise {
                         self.ready.push(px);
                         continue;
                     }
-                    if self.rejected {
-                        continue;
-                    }
-                    match verdict {
-                        Verdict::Deliver if hover.calibrated() => {
-                            if !self.unconfirmed {
-                                self.unconfirmed = true;
-                                self.marks.push((self.ready.len(), Mark::Unconfirmed));
-                            }
-                            self.net = (self.net.0 + px.0, self.net.1 + px.1);
-                            self.ready.push(px);
+                    if !precise {
+                        if self.consume_fallback_tick(now) {
+                            continue;
                         }
-                        Verdict::Deliver => {
-                            self.ready.extend(self.held.drain(..));
-                            self.held_travel = 0.0;
-                            self.undecided_since = None;
+                        if self.take_non_precise_credit(now) {
                             self.ready.push(px);
-                        }
-                        Verdict::Discard => self.forget_held(),
-                        Verdict::Unknown => {
-                            self.undecided_since.get_or_insert(now);
-                            self.hold(px);
+                            continue;
                         }
                     }
+                    self.undecided_since.get_or_insert(now);
+                    self.hold(px);
                 }
             }
         }
@@ -173,7 +158,6 @@ impl NativePairing {
             hover.note_absent(now);
         }
         self.distrust_if_unreported(now);
-        self.reject_if_overdue(now, pad);
     }
 
     pub fn on_wheel_tick(
@@ -186,25 +170,69 @@ impl NativePairing {
             hover.note_tick(local, now);
         }
         self.on_pointer_report();
-        self.settle(Mark::Confirmed);
-        self.forget_net();
         self.undecided_since = None;
-        self.rejected = false;
+        if self
+            .last_precise
+            .is_some_and(|at| now.saturating_duration_since(at) > PAIR_WINDOW)
+        {
+            self.forget_held();
+        }
+        let had_held = !self.held.is_empty();
+        if had_held && std::mem::take(&mut self.pending_swipe) {
+            self.swipes.push(self.ready.len());
+        }
         self.ready.extend(self.held.drain(..));
         self.held_travel = 0.0;
         let streaming = self
             .last_precise
             .is_some_and(|at| now.saturating_duration_since(at) < STREAM_WINDOW);
-        if streaming {
+        if (had_held || streaming) && self.last_was_precise {
             self.paired = true;
         }
-        streaming
+        if had_held || (streaming && self.paired) {
+            self.fallback_tick_at = None;
+            return true;
+        }
+        if streaming && !self.last_was_precise {
+            self.non_precise_credits = self.non_precise_credits.saturating_add(1);
+            self.non_precise_credit_at = Some(now);
+            self.fallback_tick_at = None;
+            return true;
+        }
+        self.fallback_tick_at = Some(now);
+        false
     }
 
     pub fn on_modified_wheel_report(&mut self) {
         self.on_pointer_report();
-        self.settle(Mark::Confirmed);
-        self.forget_net();
+        self.undecided_since = None;
+        let had_held = !self.held.is_empty();
+        if had_held && std::mem::take(&mut self.pending_swipe) {
+            self.swipes.push(self.ready.len());
+        }
+        self.ready.extend(self.held.drain(..));
+        self.held_travel = 0.0;
+        if had_held && self.last_was_precise {
+            self.paired = true;
+        }
+    }
+
+    pub fn is_trusted(&self) -> bool {
+        self.trusted && self.unreported_moves < UNREPORTED_MOVES
+    }
+
+    pub fn distrust(&mut self) {
+        self.trusted = false;
+        self.paired = false;
+        self.pending_swipe = false;
+        self.forget_held();
+        self.clear_non_precise_credits();
+    }
+
+    pub fn discard_held(&mut self) {
+        if !self.paired {
+            self.forget_held();
+        }
     }
 
     pub fn on_pointer_report(&mut self) {
@@ -221,6 +249,37 @@ impl NativePairing {
         }
     }
 
+    fn consume_fallback_tick(&mut self, now: Instant) -> bool {
+        let Some(at) = self.fallback_tick_at else {
+            return false;
+        };
+        self.fallback_tick_at = None;
+        now.saturating_duration_since(at) <= FALLBACK_TICK_WINDOW
+    }
+
+    fn take_non_precise_credit(&mut self, now: Instant) -> bool {
+        if self.non_precise_credits == 0 {
+            return false;
+        }
+        let fresh = self
+            .non_precise_credit_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= TICK_CREDIT_WINDOW);
+        if !fresh {
+            self.clear_non_precise_credits();
+            return false;
+        }
+        self.non_precise_credits -= 1;
+        if self.non_precise_credits == 0 {
+            self.non_precise_credit_at = None;
+        }
+        true
+    }
+
+    fn clear_non_precise_credits(&mut self) {
+        self.non_precise_credits = 0;
+        self.non_precise_credit_at = None;
+    }
+
     pub fn take(&mut self) -> (f32, Vec<(f32, f32)>) {
         (
             std::mem::replace(&mut self.zoom, 1.0),
@@ -228,62 +287,19 @@ impl NativePairing {
         )
     }
 
-    pub fn take_marks(&mut self) -> Vec<(usize, Mark)> {
-        std::mem::take(&mut self.marks)
-    }
-
     pub fn take_swipes(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.swipes)
     }
 
-    pub fn settle_due(&self) -> Option<Instant> {
-        if !self.unconfirmed {
-            return None;
-        }
-        let quiet = self.last_precise? + STREAM_WINDOW;
-        let overdue = self.overdue_since.map(|since| since + REPORT_GRACE);
-        Some(overdue.map_or(quiet, |overdue| overdue.min(quiet)) + Duration::from_millis(1))
-    }
-
-    fn reject_if_overdue(&mut self, now: Instant, pad: (f32, f32)) {
-        if !self.unconfirmed {
-            return;
-        }
-        let beyond = |net: f32, line: f32| line > 0.0 && net.abs() >= line * UNREPORTED_LINES;
-        if beyond(self.net.0, pad.0) || beyond(self.net.1, pad.1) {
-            self.overdue_since.get_or_insert(now);
-        }
-        if self.overdue_since.is_some_and(|since| now.saturating_duration_since(since) > REPORT_GRACE) {
-            self.trusted = false;
-            self.forget_held();
-            self.rejected = true;
-            self.settle(Mark::Rejected);
-            self.forget_net();
-        }
-    }
-
-    fn settle_by_trust(&mut self) {
-        self.settle(if self.trusted { Mark::Confirmed } else { Mark::Rejected });
-    }
-
-    fn settle(&mut self, outcome: Mark) {
-        if std::mem::take(&mut self.unconfirmed) {
-            self.marks.push((self.ready.len(), outcome));
-        }
-    }
-
-    fn forget_net(&mut self) {
-        self.net = (0.0, 0.0);
-        self.overdue_since = None;
-    }
-
     pub fn reset(&mut self) {
-        self.settle_by_trust();
         self.forget_held();
         self.undecided_since = None;
         self.last_precise = None;
+        self.last_was_precise = false;
         self.paired = false;
-        self.rejected = false;
+        self.pending_swipe = false;
+        self.clear_non_precise_credits();
+        self.fallback_tick_at = None;
     }
 
     fn hold(&mut self, px: (f32, f32)) {
@@ -345,13 +361,15 @@ mod tests {
 
     fn located() -> (NativePairing, HoverOracle, Instant) {
         let mut hover = HoverOracle::new();
+        let mut pairing = NativePairing::new();
         let now = Instant::now();
         for _ in 0..3 {
             hover.note_cursor((500.0, 500.0), now);
             hover.note_local((400.0, 300.0), now);
         }
+        pairing.on_pointer_report();
         assert!(hover.calibrated());
-        (NativePairing::new(), hover, now)
+        (pairing, hover, now)
     }
 
     // tmux cannot report pixel positions 
@@ -401,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn located_pane_moves_on_the_first_pixel_of_every_flick_and_the_tick_keeps_it() {
+    fn located_pane_holds_each_flick_until_its_tick_and_flushes_all_of_it() {
         let (mut pairing, mut hover, now) = located();
         for flick in 0..4 {
             let start = now + STREAM_WINDOW * 2 * flick;
@@ -413,10 +431,9 @@ mod tests {
                 PANE,
                 PAD,
             );
-            assert_eq!(pairing.take().1, vec![(0.0, 3.0)], "flick {flick} waited for the tick");
-            assert_eq!(pairing.take_marks(), vec![(0, Mark::Unconfirmed)]);
+            assert!(pairing.take().1.is_empty(), "flick {flick} must wait for its tick");
             assert!(pairing.on_wheel_tick(Some((400.0, 300.0)), start, &mut hover));
-            assert_eq!(pairing.take_marks(), vec![(0, Mark::Confirmed)], "flick {flick} was not kept");
+            assert_eq!(pairing.take().1, vec![(0.0, 3.0)], "flick {flick} flushed held travel");
         }
     }
 
@@ -438,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proven_gesture_keeps_flowing_until_the_pointer_moves_away() {
+    fn a_new_gesture_requires_its_own_tick_even_at_the_same_cursor_point() {
         let mut pairing = NativePairing::new();
         let mut hover = HoverOracle::new();
         let now = Instant::now();
@@ -451,7 +468,7 @@ mod tests {
             PAD,
         );
         assert!(pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover));
-        pairing.take();
+        assert_eq!(pairing.take().1, vec![(0.0, 1.0)]);
 
         pairing.ingest(
             vec![at(2.0, PHASE_BEGAN, (500.0, 500.0))],
@@ -461,6 +478,8 @@ mod tests {
             PANE,
             PAD,
         );
+        assert!(pairing.take().1.is_empty());
+        assert!(pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover));
         assert_eq!(pairing.take().1, vec![(0.0, 2.0)]);
 
         pairing.ingest(
@@ -474,7 +493,7 @@ mod tests {
         assert_eq!(
             pairing.take().1,
             Vec::<(f32, f32)>::new(),
-            "moving the pointer away voids the latch"
+            "moving the pointer away delivers nothing"
         );
     }
 
@@ -483,7 +502,7 @@ mod tests {
         let mut pairing = NativePairing::new();
         let mut hover = HoverOracle::new();
         let now = Instant::now();
-        let deltas: Vec<_> = (0..200).map(|_| scroll(10.0, 0)).collect();
+        let deltas: Vec<_> = (0..400).map(|_| scroll(10.0, 0)).collect();
         pairing.ingest(deltas, 1.0, now, &mut hover, PANE, PAD);
         pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover);
         let total: f32 = pairing.take().1.iter().map(|(_, dy)| dy).sum();
@@ -549,14 +568,15 @@ mod tests {
             PANE,
             PAD,
         );
+        assert!(pairing.take().1.is_empty(), "held until PTY tick confirms the pane");
+        assert!(
+            pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover),
+            "duplicate PTY SGR wheel tick is swallowed"
+        );
         assert_eq!(
             pairing.take().1,
             vec![(0.0, -3.5 * COCOA_WHEEL_TICK_PX * 2.0)],
             "accelerated Cocoa tick scales by 40 CSS px * display scale"
-        );
-        assert!(
-            pairing.on_wheel_tick(Some((400.0, 300.0)), now, &mut hover),
-            "duplicate PTY SGR wheel tick is swallowed"
         );
 
         pairing.ingest(
@@ -641,7 +661,6 @@ mod tests {
         pairing: NativePairing,
         hover: HoverOracle,
         delivered: f32,
-        unconfirmed_from: Option<f32>,
         first_delivery: Option<Instant>,
     }
 
@@ -659,7 +678,6 @@ mod tests {
                 pairing: NativePairing::new(),
                 hover,
                 delivered: 0.0,
-                unconfirmed_from: None,
                 first_delivery: None,
             }
         }
@@ -691,30 +709,11 @@ mod tests {
 
         fn collect(&mut self, now: Instant) {
             let steps = self.pairing.take().1;
-            let mut apply = |steps: &[(f32, f32)], delivered: &mut f32| {
-                let moved: f32 = steps.iter().map(|(_, dy)| dy).sum();
-                if moved != 0.0 {
-                    self.first_delivery.get_or_insert(now);
-                }
-                *delivered += moved;
-            };
-            let mut from = 0;
-            for (at, mark) in self.pairing.take_marks() {
-                apply(&steps[from..at], &mut self.delivered);
-                from = at;
-                match mark {
-                    Mark::Unconfirmed => {
-                        self.unconfirmed_from.get_or_insert(self.delivered);
-                    }
-                    Mark::Confirmed => self.unconfirmed_from = None,
-                    Mark::Rejected => {
-                        if let Some(start) = self.unconfirmed_from.take() {
-                            self.delivered = start;
-                        }
-                    }
-                }
+            let moved: f32 = steps.iter().map(|(_, dy)| dy).sum();
+            if moved != 0.0 {
+                self.first_delivery.get_or_insert(now);
             }
-            apply(&steps[from..], &mut self.delivered);
+            self.delivered += moved;
         }
     }
 
@@ -911,10 +910,10 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_start_whose_first_tick_comes_late_moves_at_once_and_keeps_all_of_it() {
+    fn a_slow_start_whose_first_tick_comes_late_keeps_all_of_it_without_leaking_when_hidden() {
         let start = Instant::now();
-        let mut visible = Instance::located_at(LEFT, start);
-        let mut hidden = Instance::located_at(LEFT, start);
+        let mut visible = Instance::pointed_at(LEFT, start);
+        let mut hidden = Instance::pointed_at(LEFT, start);
         let mut terminal = Terminal {
             pending: -(CELL - 0.5),
             ..Terminal::default()
@@ -932,15 +931,15 @@ mod tests {
             |_| {},
         );
         hidden.settle(start + STREAM_WINDOW * 60);
-        assert_eq!(visible.first_delivery, Some(start));
         assert_eq!(visible.delivered, total(&steps));
         assert_eq!(hidden.delivered, 0.0);
+        assert_eq!(hidden.first_delivery, None);
     }
 
     #[test]
-    fn a_fast_start_scrolls_at_once_and_a_late_tick_keeps_all_of_it() {
+    fn a_fast_start_holds_until_its_tick_and_flushes_all_of_it() {
         let start = Instant::now();
-        let mut pane = Instance::located_at(LEFT, start);
+        let mut pane = Instance::pointed_at(LEFT, start);
         let cursor = (500.0, 500.0);
         let mut now = start;
         for i in 0..18 {
@@ -949,81 +948,107 @@ mod tests {
             now += Duration::from_millis(4);
         }
         assert!(now - start <= REPORT_GRACE);
-        assert_eq!(pane.delivered, 720.0, "nothing waits for the tick or falls off a cap");
+        assert_eq!(pane.delivered, 0.0);
         assert!(pane.tick(cursor, now));
+        assert_eq!(pane.delivered, 720.0);
         pane.settle(now + STREAM_WINDOW * 2);
         assert_eq!(pane.delivered, 720.0);
     }
 
     #[test]
-    fn a_pane_that_never_hears_a_tick_undoes_the_gesture_and_ignores_the_rest_of_it() {
+    fn scrolling_a_floating_pane_right_after_scrolling_the_browser_never_leaks() {
         let start = Instant::now();
-        let mut hidden = Instance::located_at(LEFT, start);
+        let mut browser = Instance::pointed_at(LEFT, start);
         let cursor = (500.0, 500.0);
-        let mut now = start;
-        hidden.feed(at(30.0, PHASE_BEGAN, cursor), now);
-        for _ in 0..30 {
-            now += FRAME;
-            hidden.feed(at(30.0, PHASE_CHANGED, cursor), now);
-        }
-        assert!(hidden.pairing.rejected);
-        assert_eq!(hidden.delivered, 0.0, "what it scrolled is undone");
 
-        now += FRAME;
-        hidden.feed(at(30.0, PHASE_CHANGED, cursor), now);
-        assert_eq!(hidden.delivered, 0.0, "nothing moves once rejected");
+        browser.feed(at(20.0, PHASE_BEGAN, cursor), start);
+        assert!(browser.tick(cursor, start + FRAME));
+        browser.feed(at(20.0, PHASE_CHANGED, cursor), start + FRAME * 2);
+        assert_eq!(browser.delivered, 40.0);
 
-        assert!(
-            hidden.tick(cursor, now),
-            "a tick is still proof the pointer is over this pane"
+        let float_start = start + FRAME * 4;
+        browser.feed(at(25.0, PHASE_BEGAN, cursor), float_start);
+        browser.feed(at(25.0, PHASE_CHANGED, cursor), float_start + FRAME);
+        browser.feed(at(25.0, PHASE_CHANGED, cursor), float_start + FRAME * 2);
+        assert_eq!(browser.delivered, 40.0, "trackpad scroll on floating pane must not leak");
+
+        let notch_browser = start + STREAM_WINDOW * 2;
+        let wheel = |dy: f32| NativeEvent::Scroll {
+            delta_x: 0.0,
+            delta_y: dy,
+            precise: false,
+            phase: 0,
+            point: Some(cursor),
+        };
+        browser.feed(wheel(-3.0), notch_browser);
+        assert!(browser.tick(cursor, notch_browser));
+        let after_browser_notch = browser.delivered;
+        assert_eq!(after_browser_notch, 40.0 - 3.0 * COCOA_WHEEL_TICK_PX);
+
+        let notch_float = notch_browser + Duration::from_millis(40);
+        browser.feed(wheel(-3.0), notch_float);
+        browser.feed(wheel(-3.0), notch_float + Duration::from_millis(30));
+        assert_eq!(
+            browser.delivered, after_browser_notch,
+            "trackball scroll on floating pane 40ms after browser scroll must not leak"
         );
-        assert_eq!(hidden.delivered, 0.0, "what was dropped stays dropped");
-        hidden.feed(at(5.0, PHASE_CHANGED, cursor), now + FRAME);
-        assert_eq!(hidden.delivered, 5.0);
-
-        hidden.feed(at(5.0, PHASE_BEGAN, cursor), now + STREAM_WINDOW * 2);
-        assert!(!hidden.pairing.rejected, "the next gesture asks again");
     }
 
     #[test]
-    fn a_short_unconfirmed_flick_is_undone_once_the_gesture_goes_quiet() {
+    fn non_precise_wheel_handles_pty_tick_arriving_before_native_scroll() {
         let start = Instant::now();
-        let mut hidden = Instance::located_at(LEFT, start);
+        let mut browser = Instance::pointed_at(LEFT, start);
         let cursor = (500.0, 500.0);
-        let mut now = start;
-        for i in 0..5 {
-            let phase = if i == 0 { PHASE_BEGAN } else { PHASE_CHANGED };
-            hidden.feed(at(6.0, phase, cursor), now);
-            now += FRAME;
-        }
-        let last = now - FRAME;
-        assert_eq!(hidden.delivered, 30.0, "too short to be rejected mid-gesture");
-        let due = hidden.pairing.settle_due().expect("a wake-up to settle the gesture");
-        assert!(due > last + STREAM_WINDOW);
-        hidden.settle(last + STREAM_WINDOW);
-        assert_eq!(hidden.delivered, 30.0, "still inside the gesture");
-        hidden.settle(due);
-        assert_eq!(hidden.delivered, 0.0);
-        assert_eq!(hidden.pairing.settle_due(), None);
+        let wheel = |dy: f32| NativeEvent::Scroll {
+            delta_x: 0.0,
+            delta_y: dy,
+            precise: false,
+            phase: 0,
+            point: Some(cursor),
+        };
+
+        assert!(!browser.tick(cursor, start), "idle tick falls back to discrete path");
+        browser.feed(wheel(-2.0), start + Duration::from_millis(2));
+        assert_eq!(browser.delivered, 0.0, "matching native event after fallback tick is deduplicated");
+
+        let t2 = start + Duration::from_millis(50);
+        assert!(browser.tick(cursor, t2), "active tick swallows and grants credit");
+        assert_eq!(browser.delivered, 0.0);
+        browser.feed(wheel(-4.0), t2 + Duration::from_millis(1));
+        assert_eq!(browser.delivered, -4.0 * COCOA_WHEEL_TICK_PX);
+
+        let t3 = t2 + Duration::from_millis(50);
+        browser.feed(wheel(-4.0), t3);
+        assert_eq!(browser.delivered, -4.0 * COCOA_WHEEL_TICK_PX, "unconfirmed notch over floating pane does not leak");
     }
 
     #[test]
-    fn a_new_gesture_undoes_an_unconfirmed_one_before_its_own_steps() {
+    fn blur_mid_momentum_stops_delivery_immediately() {
         let start = Instant::now();
-        let mut hidden = Instance::located_at(LEFT, start);
+        let mut pane = Instance::pointed_at(LEFT, start);
         let cursor = (500.0, 500.0);
-        hidden.pairing.ingest(
-            vec![at(10.0, PHASE_BEGAN, cursor), at(10.0, PHASE_CHANGED, cursor), at(5.0, PHASE_BEGAN, cursor)],
-            1.0,
-            start,
-            &mut hidden.hover,
-            PANE,
-            PAD,
-        );
-        let steps = hidden.pairing.take().1;
-        let marks = hidden.pairing.take_marks();
-        assert_eq!(steps.len(), 3);
-        assert_eq!(marks, vec![(0, Mark::Unconfirmed), (2, Mark::Rejected), (2, Mark::Unconfirmed)]);
+        pane.feed(at(20.0, PHASE_BEGAN, cursor), start);
+        assert!(pane.tick(cursor, start + FRAME));
+        assert_eq!(pane.delivered, 20.0);
+
+        pane.pairing.distrust();
+        pane.feed(at(15.0, MOMENTUM, cursor), start + FRAME * 2);
+        assert_eq!(pane.delivered, 20.0);
+    }
+
+    #[test]
+    fn a_smooth_mouse_without_phase_resets_pairing_after_stream_window() {
+        let start = Instant::now();
+        let mut pane = Instance::pointed_at(LEFT, start);
+        let cursor = (500.0, 500.0);
+        pane.feed(at(12.0, 0, cursor), start);
+        assert!(pane.tick(cursor, start + FRAME));
+        pane.feed(at(12.0, 0, cursor), start + FRAME * 2);
+        assert_eq!(pane.delivered, 24.0);
+
+        let later = start + STREAM_WINDOW * 2;
+        pane.feed(at(12.0, 0, cursor), later);
+        assert_eq!(pane.delivered, 24.0);
     }
 
     #[test]
@@ -1057,79 +1082,6 @@ mod tests {
         assert_eq!(hidden.delivered, 0.0);
     }
 
-    #[test]
-    fn a_pane_the_pointer_moved_over_keeps_a_gesture_too_short_for_a_wheel_report() {
-        let start = Instant::now();
-        let mut pointed = Instance::pointed_at(LEFT, start);
-        let mut unproven = Instance::located_at(LEFT, start);
-        let mut terminal = Terminal::default();
-        let steps = flick(&[6.0, 6.0, 6.0], (500.0, 500.0));
-        let now = play(&steps, start, &mut [&mut pointed, &mut unproven], &mut terminal, |_| 0, |_| {});
-        pointed.settle(now + STREAM_WINDOW * 2);
-        unproven.settle(now + STREAM_WINDOW * 2);
-        assert_eq!(pointed.delivered, 18.0);
-        assert_eq!(unproven.delivered, 0.0, "without any report from the terminal it could be a hidden tab");
-    }
-
-    #[test]
-    fn back_and_forth_never_adds_up_to_a_missed_line() {
-        let start = Instant::now();
-        let mut pointed = Instance::pointed_at(LEFT, start);
-        let mut unproven = Instance::located_at(LEFT, start);
-        let mut terminal = Terminal::default();
-        let deltas: Vec<f32> = (0..60).map(|i| if i % 2 == 0 { 30.0 } else { -30.0 }).collect();
-        let steps = flick(&deltas, (500.0, 500.0));
-        play(&steps, start, &mut [&mut pointed, &mut unproven], &mut terminal, |_| 0, |instances| {
-            assert!(!instances[0].pairing.rejected && !instances[1].pairing.rejected, "1800px of travel that never leaves the line");
-        });
-    }
-
-    #[test]
-    fn the_pane_under_the_pointer_is_never_rejected_whatever_the_terminal_carried_over() {
-        for carried in [-(CELL - 0.5), 0.0, CELL - 0.5] {
-            for step in [1.0, 3.0, 12.0] {
-                for distance in [10.0, 40.0, 130.0] {
-                    let start = Instant::now();
-                    let mut pointed = Instance::pointed_at(LEFT, start);
-                    let mut terminal = Terminal { pending: carried, ..Terminal::default() };
-                    let steps = flick(&vec![step; (distance / step) as usize], (500.0, 500.0));
-                    let case = format!("{distance}px in {step}px steps with {carried}px carried over");
-                    let now = play(&steps, start, &mut [&mut pointed], &mut terminal, |_| 0, |instances| {
-                        assert!(!instances[0].pairing.rejected, "{case}");
-                    });
-                    pointed.settle(now + STREAM_WINDOW * 2);
-                    assert_eq!(pointed.delivered, total(&steps), "{case}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn stale_trust_ends_once_a_gesture_passes_the_limit_without_a_report() {
-        let start = Instant::now();
-        let mut hidden = Instance::pointed_at(LEFT, start);
-        let cursor = (500.0, 500.0);
-        let mut now = start;
-        let lines = |px: f32| px / PAD.1;
-        let mut moved = 0.0;
-        for i in 0.. {
-            let phase = if i == 0 { PHASE_BEGAN } else { PHASE_CHANGED };
-            hidden.feed(at(8.0, phase, cursor), now);
-            moved += 8.0;
-            now += FRAME;
-            if hidden.pairing.rejected {
-                break;
-            }
-        }
-        assert!(lines(moved) >= UNREPORTED_LINES, "rejected after only {} lines", lines(moved));
-        assert_eq!(hidden.delivered, 0.0);
-
-        now += STREAM_WINDOW * 2;
-        hidden.feed(at(6.0, PHASE_BEGAN, cursor), now);
-        hidden.settle(now + STREAM_WINDOW * 2);
-        assert_eq!(hidden.delivered, 0.0, "a short gesture is no longer kept on stale trust");
-    }
-
     fn cursor(point: (f32, f32)) -> NativeEvent {
         NativeEvent::Cursor { point }
     }
@@ -1147,7 +1099,7 @@ mod tests {
         let now = start + Duration::from_secs(1);
         hidden.feed(at(6.0, PHASE_BEGAN, (540.0, 500.0)), now);
         hidden.settle(now + STREAM_WINDOW * 2);
-        assert_eq!(hidden.delivered, 0.0, "a short gesture is undone with no scroll needed to find out");
+        assert_eq!(hidden.delivered, 0.0);
     }
 
     #[test]
@@ -1165,29 +1117,6 @@ mod tests {
     }
 
     #[test]
-    fn a_gesture_settling_while_reports_are_still_on_their_way_is_kept() {
-        let start = Instant::now();
-        let mut busy = Instance::pointed_at(LEFT, start);
-        busy.feed(at(6.0, PHASE_BEGAN, (500.0, 500.0)), start);
-        let read = start + Duration::from_millis(100);
-        busy.pairing.ingest(
-            (0..6).map(|i| cursor((300.0 + i as f32 * 10.0, 500.0))).collect(),
-            1.0,
-            read,
-            &mut busy.hover,
-            PANE,
-            PAD,
-        );
-        busy.collect(read);
-        let quiet = start + STREAM_WINDOW + Duration::from_millis(1);
-        assert!(quiet - read < REPORT_GRACE);
-        busy.settle(quiet);
-        assert_eq!(busy.delivered, 6.0, "moves read moments ago may still have their reports queued");
-        busy.pairing.on_pointer_report();
-        assert!(busy.pairing.trusted);
-    }
-
-    #[test]
     fn moves_outside_or_along_the_edge_of_the_pane_say_nothing() {
         let start = Instant::now();
         let mut pane = Instance::pointed_at(LEFT, start);
@@ -1198,36 +1127,6 @@ mod tests {
         }
         pane.settle(start + Duration::from_secs(1));
         assert!(pane.pairing.trusted);
-    }
-
-    #[test]
-    fn turning_back_after_passing_the_limit_still_rejects_and_leaves_no_overdue_wake() {
-        let start = Instant::now();
-        let mut hidden = Instance::pointed_at(LEFT, start);
-        let cursor = (500.0, 500.0);
-        let mut now = start;
-        let mut moved = 0.0;
-        for i in 0.. {
-            let phase = if i == 0 { PHASE_BEGAN } else { PHASE_CHANGED };
-            hidden.feed(at(8.0, phase, cursor), now);
-            moved += 8.0;
-            if moved >= PAD.1 * UNREPORTED_LINES {
-                break;
-            }
-            now += FRAME;
-        }
-        let crossed = now;
-        for _ in 0..4 {
-            now += FRAME;
-            hidden.feed(at(-12.0, PHASE_CHANGED, cursor), now);
-        }
-        assert!(!hidden.pairing.rejected, "still inside the grace");
-        let later = crossed + REPORT_GRACE + Duration::from_millis(5);
-        assert!(later - now < STREAM_WINDOW);
-        hidden.feed(at(1.0, PHASE_CHANGED, cursor), later);
-        assert!(hidden.pairing.rejected, "the report was due once the gesture passed the limit");
-        assert_eq!(hidden.delivered, 0.0);
-        assert!(hidden.pairing.settle_due().is_none_or(|due| due > later), "a wake-up already past would spin the engine");
     }
 
     #[test]
@@ -1244,8 +1143,7 @@ mod tests {
             visible.collect(start + FRAME * i);
         }
         visible.settle(start + Duration::from_secs(1));
-        assert!(!visible.pairing.rejected);
-        assert_eq!(visible.delivered, 200.0, "rolling back would also undo what the modified reports scrolled");
+        assert_eq!(visible.delivered, 200.0);
     }
 
     #[test]
@@ -1259,7 +1157,7 @@ mod tests {
             pane.feed(at(20.0, phase, cursor), now);
             now += Duration::from_millis(10);
         }
-        assert!(!pane.pairing.rejected, "300px in 140ms is still waiting");
+        assert_eq!(pane.delivered, 0.0);
         assert!(pane.tick(cursor, now - Duration::from_millis(10)));
         assert_eq!(pane.delivered, 300.0);
     }
@@ -1333,10 +1231,10 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheel_notches_deliver_to_visible_pane_and_rollback_on_hidden_pane() {
+    fn mouse_wheel_notches_deliver_to_visible_pane_and_ignore_hidden_pane() {
         let start = Instant::now();
-        let mut visible = Instance::located_at(LEFT, start);
-        let mut hidden = Instance::located_at(LEFT, start);
+        let mut visible = Instance::pointed_at(LEFT, start);
+        let mut hidden = Instance::pointed_at(LEFT, start);
         let notch = NativeEvent::Scroll {
             delta_x: 0.0,
             delta_y: 3.0,
@@ -1346,6 +1244,8 @@ mod tests {
         };
         visible.feed(notch, start);
         hidden.feed(notch, start);
+        assert_eq!(hidden.delivered, 0.0);
+        assert_eq!(hidden.first_delivery, None);
         assert!(
             visible.tick((500.0, 500.0), start),
             "duplicate terminal tick is swallowed by the native accelerated wheel"
@@ -1353,6 +1253,7 @@ mod tests {
         hidden.settle(start + REPORT_GRACE + Duration::from_millis(5));
         assert_eq!(visible.delivered, 3.0 * COCOA_WHEEL_TICK_PX);
         assert_eq!(hidden.delivered, 0.0);
+        assert_eq!(hidden.first_delivery, None);
     }
 
     #[test]
@@ -1381,13 +1282,13 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_pane_recalibrates_from_its_tick_and_is_confirmed_again_once_located() {
+    fn a_moved_pane_recalibrates_from_its_tick_and_waits_for_ticks_on_each_gesture() {
         let start = Instant::now();
-        let mut pane = Instance::located_at(LEFT, start);
+        let mut pane = Instance::pointed_at(LEFT, start);
         let cursor = (500.0, 500.0);
         pane.feed(at(10.0, PHASE_BEGAN, cursor), start);
         pane.feed(at(10.0, PHASE_CHANGED, cursor), start + FRAME);
-        assert_eq!(pane.delivered, 20.0);
+        assert_eq!(pane.delivered, 0.0);
 
         pane.origin = (100.0, 260.0);
         assert!(pane.tick(cursor, start + FRAME));
@@ -1396,10 +1297,9 @@ mod tests {
 
         let later = start + STREAM_WINDOW * 2;
         pane.feed(at(4.0, PHASE_BEGAN, cursor), later);
-        assert_eq!(
-            pane.delivered, 24.0,
-            "unlocated but latched by the tick, so it delivers at once as before"
-        );
+        assert_eq!(pane.delivered, 20.0);
+        assert!(pane.tick(cursor, later));
+        assert_eq!(pane.delivered, 24.0);
 
         let later = later + STREAM_WINDOW * 2;
         for _ in 0..3 {
@@ -1408,43 +1308,15 @@ mod tests {
         }
         assert!(pane.hover.calibrated());
         pane.feed(at(4.0, PHASE_BEGAN, cursor), later);
-        assert_eq!(pane.delivered, 28.0, "located again, so it moves before its tick");
+        assert_eq!(pane.delivered, 24.0);
         assert!(pane.tick(cursor, later));
         assert_eq!(pane.delivered, 28.0);
 
         pane.hover.invalidate();
         let later = later + STREAM_WINDOW * 2;
         pane.feed(at(6.0, PHASE_BEGAN, cursor), later);
-        assert_eq!(pane.delivered, 28.0, "a resize forgets the rect and holds");
+        assert_eq!(pane.delivered, 28.0);
         assert!(pane.tick(cursor, later));
         assert_eq!(pane.delivered, 34.0);
-    }
-
-    #[test]
-    fn the_first_movement_does_not_wait_for_the_terminals_first_tick() {
-        for (name, deltas) in [
-            ("gentle", ramp(40, 4.0)),
-            ("normal", ramp(30, 12.0)),
-            ("fast", ramp(20, 40.0)),
-        ] {
-            let start = Instant::now();
-            let mut pane = Instance::located_at(LEFT, start);
-            let mut terminal = Terminal::default();
-            let mut ticked = None;
-            let steps = flick(&deltas, (500.0, 500.0));
-            let mut now = start;
-            for step in &steps {
-                pane.feed(at(step.delta, step.phase, step.cursor), now);
-                if terminal.scroll(step.delta) {
-                    ticked.get_or_insert(now);
-                    pane.tick(step.cursor, now);
-                }
-                now += FRAME;
-            }
-            pane.settle(now + STREAM_WINDOW * 2);
-            assert!(ticked.is_some(), "{name} never ticked");
-            assert_eq!(pane.first_delivery, Some(start), "{name} waited for its tick");
-            assert_eq!(pane.delivered, total(&steps), "{name} lost distance");
-        }
     }
 }

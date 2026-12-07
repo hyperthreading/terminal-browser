@@ -21,18 +21,19 @@ private func emit(_ line: String) {
     outputLock.unlock()
 }
 
-private func windowUnderCursor(_ point: CGPoint) -> CGRect? {
+private func windowUnderCursor(_ point: CGPoint) -> (id: Int, rect: CGRect)? {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
     for info in list {
-        guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+        guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0, layer < 20 else { continue }
         if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
-        guard let raw = info[kCGWindowBounds as String],
+        guard let id = info[kCGWindowNumber as String] as? Int,
+              let raw = info[kCGWindowBounds as String],
               let bounds = CGRect(dictionaryRepresentation: raw as! CFDictionary),
               bounds.width > 1, bounds.height > 1 else { continue }
-        if bounds.contains(point) { return bounds }
+        if bounds.contains(point) { return (id, bounds) }
     }
     return nil
 }
@@ -40,7 +41,7 @@ private func windowUnderCursor(_ point: CGPoint) -> CGRect? {
 private final class WindowProbe {
     private let lock = NSLock()
     private var lastPoint = CGPoint(x: CGFloat.infinity, y: CGFloat.infinity)
-    private var lastRect: CGRect?
+    private var lastWindow: (id: Int, rect: CGRect)?
     private var lastProbe = 0.0
 
     func refresh(_ point: CGPoint, force: Bool, idleRefresh: Bool = false) {
@@ -53,14 +54,18 @@ private final class WindowProbe {
         }
         lastPoint = point
         lastProbe = now
-        let previous = lastRect
-        let rect = windowUnderCursor(point)
-        lastRect = rect
-        let changed = previous.map { p in rect.map { !$0.equalTo(p) } ?? true } ?? (rect != nil)
+        let previous = lastWindow
+        let current = windowUnderCursor(point)
+        lastWindow = current
+        let changed = switch (previous, current) {
+        case (nil, nil): false
+        case let (p?, c?): p.id != c.id || !p.rect.equalTo(c.rect)
+        default: true
+        }
         lock.unlock()
         guard changed else { return }
-        if let rect {
-            emit("w \(rect.origin.x) \(rect.origin.y) \(rect.width) \(rect.height)")
+        if let current {
+            emit("w \(current.id) \(current.rect.origin.x) \(current.rect.origin.y) \(current.rect.width) \(current.rect.height)")
         } else {
             emit("w none")
         }
@@ -69,7 +74,7 @@ private final class WindowProbe {
     func invalidate() {
         lock.lock()
         lastPoint = CGPoint(x: CGFloat.infinity, y: CGFloat.infinity)
-        lastRect = nil
+        lastWindow = nil
         lock.unlock()
     }
 }

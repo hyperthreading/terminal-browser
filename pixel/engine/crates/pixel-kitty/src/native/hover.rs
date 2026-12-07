@@ -38,7 +38,8 @@ pub(crate) struct HoverOracle {
     candidate: Option<(Point, u32)>,
     cursor: Option<Sample>,
     previous: Option<Sample>,
-    window: Option<Rect>,
+    window: Option<(u32, Rect)>,
+    own_window: Option<u32>,
     latch: Option<Latch>,
 }
 
@@ -50,10 +51,12 @@ impl HoverOracle {
             cursor: None,
             previous: None,
             window: None,
+            own_window: None,
             latch: None,
         }
     }
 
+    #[cfg(test)]
     pub fn calibrated(&self) -> bool {
         self.origin.is_some()
     }
@@ -69,11 +72,14 @@ impl HoverOracle {
         self.cursor = Some(Sample { point, at: now });
     }
 
-    pub fn note_window(&mut self, rect: Option<Rect>) {
-        self.window = rect;
+    pub fn note_window(&mut self, window: Option<(u32, Rect)>) {
+        self.window = window;
     }
 
     pub fn note_local(&mut self, local: Point, now: Instant) {
+        if let Some((id, _)) = self.window {
+            self.own_window = Some(id);
+        }
         let Some(cursor) = self.fresh_cursor(now) else {
             return;
         };
@@ -89,6 +95,9 @@ impl HoverOracle {
     }
 
     pub fn note_tick(&mut self, local: Point, now: Instant) {
+        if let Some((id, _)) = self.window {
+            self.own_window = Some(id);
+        }
         let Some(cursor) = self.fresh_cursor(now) else {
             return;
         };
@@ -123,6 +132,7 @@ impl HoverOracle {
     pub fn invalidate(&mut self) {
         self.origin = None;
         self.candidate = None;
+        self.own_window = None;
         self.latch = None;
     }
 
@@ -137,7 +147,8 @@ impl HoverOracle {
             }
             let pane_rect = (origin.0, origin.1, pane.0, pane.1);
             return match self.window {
-                Some(window) if !covers(window, pane_rect) => Verdict::Discard,
+                Some((id, _)) if self.own_window.is_some_and(|own| own != id) => Verdict::Discard,
+                Some((_, window)) if !covers(window, pane_rect) => Verdict::Discard,
                 _ => Verdict::Deliver,
             };
         }
@@ -149,7 +160,10 @@ impl HoverOracle {
             return Verdict::Unknown;
         }
         match latch.hovered {
-            true => Verdict::Deliver,
+            true => match self.window {
+                Some((id, _)) if self.own_window.is_some_and(|own| own != id) => Verdict::Discard,
+                _ => Verdict::Deliver,
+            },
             false if now.saturating_duration_since(latch.at) < ABSENCE_TRUST => Verdict::Discard,
             false => Verdict::Unknown,
         }
@@ -382,18 +396,26 @@ mod tests {
     #[test]
     fn a_window_on_top_of_the_pane_blocks_delivery() {
         let (mut oracle, now) = calibrated();
-        oracle.note_window(Some((100.0, 200.0, 800.0, 600.0)));
+        oracle.note_window(Some((42, (100.0, 200.0, 800.0, 600.0))));
+        oracle.note_local((400.0, 300.0), now);
         assert_eq!(
             oracle.verdict(now, PANE, PAD),
             Verdict::Deliver,
             "that window is our terminal"
         );
 
-        oracle.note_window(Some((300.0, 300.0, 200.0, 200.0)));
+        oracle.note_window(Some((42, (300.0, 300.0, 200.0, 200.0))));
         assert_eq!(
             oracle.verdict(now, PANE, PAD),
             Verdict::Discard,
             "something smaller is on top"
+        );
+
+        oracle.note_window(Some((99, (0.0, 0.0, 1400.0, 1000.0))));
+        assert_eq!(
+            oracle.verdict(now, PANE, PAD),
+            Verdict::Discard,
+            "a larger window from another app is on top"
         );
 
         oracle.note_window(None);

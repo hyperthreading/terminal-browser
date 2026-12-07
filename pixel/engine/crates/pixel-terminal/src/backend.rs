@@ -296,6 +296,8 @@ impl TerminalBackend {
             terminal::Event::Focus(focused) => {
                 if focused {
                     self.presenter.focused(&mut self.term)?;
+                } else {
+                    self.presenter.blurred();
                 }
                 let gained = focused && !self.focused;
                 self.focused = focused;
