@@ -71,7 +71,11 @@ void (async () => {
   await app.whenReady();
   debug("bootstrap", { entry, tty: process.env.PIXEL_TTY ?? null });
   if (process.platform === "darwin") app.dock?.hide();
-  const chromiumSwitch = (arg: string) => arg.startsWith("--ozone-platform=") || arg.startsWith("--screen-info=");
+  const chromiumSwitch = (arg: string) =>
+    arg.startsWith("--ozone-platform=") ||
+    arg.startsWith("--screen-info=") ||
+    arg.startsWith("--use-gl=") ||
+    arg.startsWith("--use-angle=");
   process.argv = [process.argv[0], path.resolve(entry), ...process.argv.slice(3).filter((arg) => !chromiumSwitch(arg))];
   takeLaunchEnv([RESUME_TOKEN_ENV, RESUME_LAUNCHER_ENV]);
   require(path.resolve(entry));
