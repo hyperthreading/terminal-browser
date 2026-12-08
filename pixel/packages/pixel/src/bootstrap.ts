@@ -74,8 +74,7 @@ void (async () => {
   const chromiumSwitch = (arg: string) =>
     arg.startsWith("--ozone-platform=") ||
     arg.startsWith("--screen-info=") ||
-    arg.startsWith("--use-gl=") ||
-    arg.startsWith("--use-angle=");
+    arg.startsWith("--use-gl=");
   process.argv = [process.argv[0], path.resolve(entry), ...process.argv.slice(3).filter((arg) => !chromiumSwitch(arg))];
   takeLaunchEnv([RESUME_TOKEN_ENV, RESUME_LAUNCHER_ENV]);
   require(path.resolve(entry));

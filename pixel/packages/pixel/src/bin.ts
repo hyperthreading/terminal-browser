@@ -151,12 +151,7 @@ async function main(): Promise<number> {
     // headless ozone reports a 1x1 screen unless told otherwise:
     // https://source.chromium.org/chromium/chromium/src/+/refs/tags/150.0.7871.212:ui/ozone/platform/headless/headless_screen.cc;l=37-46
     if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-      chromiumArgs.push(
-        "--ozone-platform=headless",
-        "--screen-info={8192x8192}",
-        "--use-gl=angle",
-        "--use-angle=swiftshader",
-      );
+      chromiumArgs.push("--ozone-platform=headless", "--screen-info={8192x8192}", "--use-gl=disabled");
     }
   }
 
