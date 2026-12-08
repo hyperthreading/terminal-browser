@@ -146,6 +146,10 @@ export class BitmapPresenter {
     return true;
   }
 
+  cancel(): void {
+    this.pending = null;
+  }
+
   private drain(): void {
     this.scheduled = false;
     const pending = this.pending;

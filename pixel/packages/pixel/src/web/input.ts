@@ -234,10 +234,8 @@ export class PageInput {
     const ticksY = -Math.sign(event.deltaY);
     if (ticksX === 0 && ticksY === 0) return;
     const { x, y } = this.wheelPoint(event, this.target.scale());
-    const step = WHEEL_DETENT_PX;
-    const instant =
-      process.env.TERMINAL_BROWSER_INSTANT_WHEEL_TICKS === "1" ||
-      (process.platform === "darwin" && process.env.TERMINAL_BROWSER_INSTANT_WHEEL_TICKS !== "0");
+    const instant = process.env.TERMINAL_BROWSER_INSTANT_WHEEL_TICKS !== "0";
+    const step = instant ? INSTANT_WHEEL_TICK_PX : WHEEL_DETENT_PX;
     this.send({
       type: "mouseWheel",
       x,
@@ -540,6 +538,7 @@ const SELECTION_SNIPPET = `(() => {
 })()`;
 
 
+const INSTANT_WHEEL_TICK_PX = 40;
 const WHEEL_DETENT_PX = process.platform === "darwin" ? 40 : 120;
 
 function wholeDelta(value: number) {

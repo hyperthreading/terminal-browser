@@ -158,7 +158,7 @@ test("wheel uses scaled event coordinates even before any pointer move", () => {
   assert.equal(calls[0][1].hasPreciseScrollingDeltas, true);
 });
 
-test("discrete SGR wheel ticks use instant scrolling on macOS unless disabled", () => {
+test("discrete SGR wheel ticks use instant scrolling unless disabled", () => {
   const { calls, target } = fakeTarget();
   target.scale = () => 2;
   const prev = process.env.TERMINAL_BROWSER_INSTANT_WHEEL_TICKS;
@@ -168,7 +168,8 @@ test("discrete SGR wheel ticks use instant scrolling on macOS unless disabled", 
     assert.equal(calls.length, 1);
     assert.equal(calls[0][1].x, 100);
     assert.equal(calls[0][1].y, 150);
-    assert.equal(calls[0][1].hasPreciseScrollingDeltas, process.platform === "darwin");
+    assert.equal(calls[0][1].deltaY, -40);
+    assert.equal(calls[0][1].hasPreciseScrollingDeltas, true);
 
     process.env.TERMINAL_BROWSER_INSTANT_WHEEL_TICKS = "0";
     new PageInput(target).wheel({ x: 200, y: 300, deltaX: 0, deltaY: 34, precise: false, mods });

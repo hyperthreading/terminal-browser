@@ -123,6 +123,7 @@ export class PageHost {
   private terminalVisible = true;
   private framePinned = false;
   private wholeSurfaceNext = true;
+  private sawShmFrame = false;
   private readonly bitmaps: BitmapPresenter;
   private lastFrameSize: { width: number; height: number } | null = null;
   onFrameSubmitted: (() => void) | null = null;
@@ -200,6 +201,14 @@ export class PageHost {
     screen.on("display-metrics-changed", this.onDisplayChange);
     this.window.webContents.on("paint", (event, dirtyRect, image) => {
       const shmFrame = event.softwareFrame;
+      // On Linux with software compositing, Electron emits both a bitmap paint and a zero-copy
+      // softwareFrame for each frame; letting the bitmap drain clobbers scrollTree metadata.
+      if (shmFrame?.frameInfo.widgetType === "frame") {
+        this.sawShmFrame = true;
+        this.bitmaps.cancel();
+      } else if (!event.texture && !shmFrame && this.sawShmFrame) {
+        return;
+      }
       const size = event.texture
         ? {
             width: event.texture.textureInfo.codedSize.width,
@@ -318,7 +327,10 @@ export class PageHost {
     this.layout = layout;
     this.renderScale = renderScaleFor(layout);
     if (!sizeChanged) return;
-    if (!options?.keepFrame) this.surface.clear();
+    if (!options?.keepFrame) {
+      this.bitmaps.cancel();
+      this.surface.clear();
+    }
     const size = this.contentSize(layout);
     this.window.setContentSize(size.width, size.height, false);
   }
@@ -662,6 +674,7 @@ export class PageHost {
     screen.off("display-added", this.onDisplayChange);
     screen.off("display-removed", this.onDisplayChange);
     screen.off("display-metrics-changed", this.onDisplayChange);
+    this.bitmaps.cancel();
     this.surface.close();
   }
 

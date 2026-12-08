@@ -182,7 +182,8 @@ impl Kitty {
                 kitty.identity = kitty.probe_identity(tty, env)?;
                 kitty.present = kitty.choose_present(tty, env)?;
                 let rex_session = env.var("TERM_PROGRAM").as_deref() == Some("rex")
-                    && env.var("REX_SESSION").is_some_and(|session| !session.is_empty());
+                    && (env.var("REX_SESSION").is_some_and(|session| !session.is_empty())
+                        || env.var("REX_BLOCK").is_some_and(|block| !block.is_empty()));
                 let requested = compressed_shm_enabled_by_env(env);
                 let ssh = present::over_ssh(env);
                 kitty.compressed_shm = (kitty.identity == Identity::Rex || rex_session)

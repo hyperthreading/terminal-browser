@@ -26,6 +26,7 @@ export class DevtoolsWindow {
   private focused = false;
   private focusPending: Promise<void> | null = null;
   private wholeSurfaceNext = true;
+  private sawShmFrame = false;
   private readonly bitmaps: BitmapPresenter;
   private cdpAttached = false;
   private destroyed = false;
@@ -89,6 +90,12 @@ export class DevtoolsWindow {
       if (!this.visible) {
         event.texture?.release();
         shmFrame?.release();
+        return;
+      }
+      if (shmFrame?.frameInfo.widgetType === "frame") {
+        this.sawShmFrame = true;
+        this.bitmaps.cancel();
+      } else if (!event.texture && !shmFrame && this.sawShmFrame) {
         return;
       }
       const presented =
