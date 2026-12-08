@@ -19,7 +19,7 @@ import { RootContext, ViewRegistry } from "./registry";
 import type { ViewEntry } from "./registry";
 import { WebView } from "./webview";
 import type { WebViewHandle, WebViewProps } from "./webview";
-import { PageScaler, electronDisplays, hostDisplayScale } from "./scale";
+import { PageScaler, electronDisplays, hostDisplayScale, isRemoteDisplay } from "./scale";
 import { detect } from "./terminal";
 import { terminalWindowBounds } from "./terminal-window";
 import { streamFromEnv, terminalFromEnv } from "./terminal/stream";
@@ -212,8 +212,11 @@ export function createRoot(options: RootOptions = {}): Root {
     },
   });
   initOffscreenMode(engineRoot.sharedTextures);
-  const displayScale = hostDisplayScale(terminal, env);
-  scaler = new PageScaler(electronDisplays, displayScale);
+  const remoteDisplay = isRemoteDisplay(env);
+  const displayScale = hostDisplayScale(terminal, env, electronDisplays, engineRoot.info.cellHeight, remoteDisplay);
+  const inferRemoteScale = remoteDisplay && !env.PIXEL_DISPLAY_SCALE && !terminal?.reportsCssPixels;
+  debug("scale", { displayScale, remoteDisplay, cellHeight: engineRoot.info.cellHeight });
+  scaler = new PageScaler(electronDisplays, displayScale, inferRemoteScale);
   scaler.resized(engineRoot.info);
 
   const quit = (entry: ViewEntry | null) => {
@@ -228,7 +231,7 @@ export function createRoot(options: RootOptions = {}): Root {
     { quit: (entry: ViewEntry | null) => quit(entry) },
   );
   const views = registry;
-  if (tty && !embed && !env.PIXEL_DISPLAY_SCALE && !terminal?.reportsCssPixels && new Set(electronDisplays.scaleFactors()).size > 1) {
+  if (tty && !embed && !remoteDisplay && !env.PIXEL_DISPLAY_SCALE && !terminal?.reportsCssPixels && new Set(electronDisplays.scaleFactors()).size > 1) {
     void terminalWindowBounds().then((bounds) => {
       const ratio = bounds && !stopping ? scaler!.located(bounds) : null;
       if (ratio != null) zoomPages(views, ratio, scaler!.pageZoom);

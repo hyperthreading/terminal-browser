@@ -8,7 +8,7 @@ Module._load = function (request, ...rest) {
   return request === "electron" ? {} : load.call(this, request, ...rest);
 };
 
-const { PageScaler, hostDisplayScale } = require("../dist/scale.js");
+const { PageScaler, hostDisplayScale, inferCellScale, isRemoteDisplay } = require("../dist/scale.js");
 
 function pane(width, height, cellWidth, cellHeight, basePx) {
   return { width, height, cellWidth, cellHeight, basePx };
@@ -92,4 +92,63 @@ test("a pane that grows wider and taller by different amounts is a resize, not a
   scaler.resized(pane(1311, 888, 10, 19, 14.4));
   assert.equal(scaler.resized(pane(2622, 1200, 19, 37, 28.0)), null);
   near(scaler.pageZoom, 1);
+});
+
+test("isRemoteDisplay detects ssh, headless ozone, and displayless linux sessions", () => {
+  assert.equal(isRemoteDisplay({ SSH_TTY: "/dev/pts/1", DISPLAY: ":0" }, "linux", []), true);
+  assert.equal(isRemoteDisplay({ SSH_CONNECTION: "10.0.0.1 1234 10.0.0.2 22" }, "darwin", []), true);
+  assert.equal(isRemoteDisplay({ DISPLAY: ":0" }, "linux", ["electron", "--ozone-platform=headless"]), true);
+  assert.equal(isRemoteDisplay({ REX_BLOCK: "block:1" }, "linux", []), true);
+  assert.equal(isRemoteDisplay({ DISPLAY: ":0" }, "linux", []), false);
+  assert.equal(isRemoteDisplay({ WAYLAND_DISPLAY: "wayland-0" }, "linux", []), false);
+  assert.equal(isRemoteDisplay({}, "darwin", []), false);
+});
+
+test("remote sessions infer 2x display scale from HiDPI terminal cell height", () => {
+  const headless = desk([MONITOR], { x: 0, y: 0 });
+  assert.equal(inferCellScale(16), 1);
+  assert.equal(inferCellScale(27), 1);
+  assert.equal(inferCellScale(28), 2);
+  assert.equal(inferCellScale(34), 2);
+
+  assert.equal(hostDisplayScale(null, {}, headless, 34, true), 2);
+  assert.equal(hostDisplayScale(null, {}, headless, 17, true), 1);
+  assert.equal(hostDisplayScale(null, { PIXEL_DISPLAY_SCALE: "1" }, headless, 34, true), 1);
+  assert.equal(hostDisplayScale({ name: "vscode", reportsCssPixels: true }, {}, headless, 34, true), 1);
+  assert.equal(hostDisplayScale(null, {}, headless, 34, false), 1);
+});
+
+test("remote sessions follow moves between 2x and 1x displays even when Electron only sees 1x", () => {
+  const headless = desk([MONITOR], { x: 0, y: 0 });
+  const scaler = new PageScaler(headless, 2, true);
+  scaler.resized(pane(2622, 1776, 19, 37, 28.0));
+
+  near(scaler.resized(pane(1311, 888, 10, 19, 14.4)), 0.5);
+  near(scaler.pageZoom, 0.5);
+
+  near(scaler.resized(pane(2622, 1776, 19, 37, 28.0)), 2);
+  near(scaler.pageZoom, 1);
+});
+
+test("remote background placeholder or client switch adopts HiDPI scale when cell height jumps", () => {
+  const headless = desk([MONITOR], { x: 0, y: 0 });
+  const background = new PageScaler(headless, 1, true);
+  background.resized(pane(640, 384, 8, 16, 12.1));
+  near(background.resized(pane(2622, 1776, 19, 37, 28.0)), 2);
+  near(background.pageZoom, 2);
+
+  const switched = new PageScaler(headless, 2, true);
+  switched.resized(pane(2400, 1400, 16, 34, 25.8));
+  near(switched.resized(pane(1200, 900, 9, 18, 13.6)), 0.5);
+  near(switched.pageZoom, 0.5);
+
+  const stay1x = new PageScaler(headless, 1, true);
+  stay1x.resized(pane(640, 384, 8, 16, 12.1));
+  assert.equal(stay1x.resized(pane(1311, 888, 10, 19, 14.4)), null);
+  near(stay1x.pageZoom, 1);
+
+  const smallStep = new PageScaler(headless, 2, true);
+  smallStep.resized(pane(2000, 1200, 14, 28, 21.2));
+  assert.equal(smallStep.resized(pane(1500, 1200, 13, 26, 19.7)), null);
+  near(smallStep.pageZoom, 1);
 });
